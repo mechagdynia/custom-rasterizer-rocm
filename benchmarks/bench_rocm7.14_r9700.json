@@ -1,0 +1,42 @@
+{
+  "torch": "2.10.0+rocm7.14.0",
+  "torch_hip": "7.14.60850",
+  "gpu_available": true,
+  "mesh_vertices": 4096,
+  "mesh_faces": 7938,
+  "resolution": 512,
+  "results": [
+    {
+      "backend": "compiled_cpu",
+      "device": "cpu",
+      "median_ms": 36.943,
+      "min_ms": 22.648,
+      "peak_vram_mib": null,
+      "iterations": 10
+    },
+    {
+      "backend": "pure_pytorch_cpu",
+      "device": "cpu",
+      "median_ms": 70.515,
+      "min_ms": 22.101,
+      "peak_vram_mib": null,
+      "iterations": 10
+    },
+    {
+      "backend": "native_hip",
+      "device": "cuda",
+      "median_ms": 0.315,
+      "min_ms": 0.306,
+      "peak_vram_mib": 6.0,
+      "iterations": 10
+    },
+    {
+      "backend": "pure_pytorch_hip",
+      "device": "cuda",
+      "median_ms": 2.728,
+      "min_ms": 2.714,
+      "peak_vram_mib": 124.59,
+      "iterations": 10
+    }
+  ]
+}

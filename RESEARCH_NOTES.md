@@ -1,0 +1,121 @@
+# Research notes: `custom_rasterizer` on ROCm
+
+Research performed on 2026-12-12 before changing the rasterizer sources.
+
+## Reference snapshots
+
+- `kijai/ComfyUI-Hunyuan3DWrapper`: commit
+  `2609efa38f6a98292476f714839b7c1e5f9b699a`.
+- `TwelveNights/Hunyuan3D-2.1-rocm`: commit
+  `ad0d862e0e36726deba4f377f4c588a261de9707`.
+- The wrapper snapshot already detects `torch.version.hip` for its local version
+  string and contains the Windows-safe `int64_t` z-buffer changes, but it still
+  presents the device source as CUDA (`.cu`, CUDA spellings, and
+  `CUDAExtension`). PyTorch may hipify this implicitly. This project will keep a
+  native HIP source instead of depending on implicit hipification.
+
+## Confirmed bugs and traps
+
+1. **The texture path depends on the compiled rasterizer.** Early upstream
+   guidance called the texture CUDA extension NVIDIA-only, but users later
+   reported successful Linux ROCm builds and texture generation on a 7900 XTX.
+   A reproducible route is PyTorch hipify followed by compiling the generated HIP
+   sources. See [Hunyuan3D-2 issue #52](https://github.com/Tencent-Hunyuan/Hunyuan3D-2/issues/52).
+
+2. **`long` is not a portable 64-bit z-buffer type.** Linux LP64 happens to make
+   `long` 64-bit; Windows LLP64 makes it 32-bit. Casting the approximately 2^62
+   z-buffer sentinel to `long` on Windows initializes it to zero. Consequently no
+   positive triangle token can win `atomicMin`, `visible_mask` stays empty, and a
+   later `max()` on the empty depth selection fails. Use `int64_t` for the
+   sentinel and every `Tensor::data_ptr` specialization. This also avoids the
+   Windows unresolved `data_ptr<long>` specialization. See
+   [Hunyuan3D-2.1 issue #195](https://github.com/Tencent-Hunyuan/Hunyuan3D-2.1/issues/195)
+   and [wrapper issue #211](https://github.com/kijai/ComfyUI-Hunyuan3DWrapper/issues/211).
+
+3. **An empty `visible_mask` is a symptom, not a valid CPU/GPU tolerance.** CPU
+   fallback has been reported to hide the failure, but tests must explicitly
+   exercise overlapping faces and verify the winning face/barycentrics so the
+   z-buffer regression cannot pass silently.
+
+4. **Build backend selection must use `torch.version.hip`, not the Python device
+   name `cuda`.** PyTorch intentionally retains the `torch.cuda` API on ROCm.
+   Checking only `torch.cuda.is_available()` or importing CUDA-branded APIs is
+   therefore insufficient to select source/flags. An AMD fork cited in issue
+   #195 uses `torch.version.hip` to select HIP inputs.
+
+5. **RDNA4 needs a real `gfx12xx` code object.** Falling back from `gfx1200` to a
+   `gfx1100` build does not repair a broken toolchain and is not a valid RDNA4
+   binary strategy. `PYTORCH_ROCM_ARCH` must be accepted explicitly, with
+   `gfx1100`, `gfx1200`, and `gfx1201` supported. A successful community build
+   for another architecture required setting `PYTORCH_ROCM_ARCH` because PyTorch
+   auto-detection omitted it. See
+   [Hunyuan3D-2 issue #373](https://github.com/Tencent-Hunyuan/Hunyuan3D-2/issues/373).
+
+6. **Windows portable ROCm can contain a broken `offload-arch.exe` launcher.** In
+   the reported RDNA4 case it retained a GitHub Actions Python path on `D:` and
+   could not start from the user's `C:` installation. This is a packaging/toolchain
+   launcher fault, not evidence that the kernel cannot target RDNA4. Native Linux
+   ROCm is the primary supported build environment for this project; source types
+   remain fixed-width and C++ stays MSVC-compatible. See
+   [wrapper issue #201](https://github.com/kijai/ComfyUI-Hunyuan3DWrapper/issues/201).
+
+7. **The corresponding ROCm report found no device-runtime incompatibility.** AMD
+   triage identified the missing HIP build configuration in upstream
+   `custom_rasterizer`, then worked on a Windows/TheRock workaround. The report
+   was moved from `ROCm/ROCm#6184` to
+   [TheRock issue #9209](https://github.com/ROCm/TheRock/issues/9209).
+
+8. **Python/torch ABI compatibility matters for wheels.** A copied `.pyd`/`.so`
+   built for another Python minor, PyTorch, or ROCm runtime can import-fail even
+   when its filename appears compatible. Wheels must be built and tested inside
+   each target image and installed into a clean environment before pytest.
+
+9. **Do not add NVIDIA pip packages to make a ROCm compile succeed.** Some early
+   community recipes supplied CUDA header packages merely to let the original
+   CUDA source compile. A native HIP port should include HIP runtime headers and
+   use ROCm PyTorch's extension machinery, without CUDA runtime dependencies.
+
+10. **Mixed iGPU/dGPU systems can select the wrong architecture.** Community
+    installers select the primary dGPU before hipify/build. Explicit
+    `PYTORCH_ROCM_ARCH` remains the reproducible choice for wheel builds. See the
+    [Hunyuan3D-2-ROCm build notes](https://github.com/yuripourre/Hunyuan3D-2-ROCm).
+
+11. **Reddit reports are useful validation, not release artifacts.** A Windows
+    RDNA4 user reported a working custom rasterizer with PyTorch
+    `2.9.1+rocm7.2.1`, but distributed the binary through an ephemeral file host.
+    Another report builds native Windows ROCm only after initializing the Visual
+    Studio environment and TheRock SDK. These reports support feasibility, but a
+    random binary must not be used for this package. See
+    [the RX 9070 XT report](https://www.reddit.com/r/ROCm/comments/1t1ebz0/comfyui_hunyuan3dwrapper_working_on_9070xt_with/)
+    and [the Windows/TheRock discussion](https://www.reddit.com/r/ROCm/comments/1szdfx6/hunyuan3d21_did_anyone_manage_to_make_it_work/).
+
+## Port decisions
+
+- Use fixed-width `int64_t` throughout the token/z-buffer interface.
+- Keep CPU and HIP entry points in one extension and expose the upstream module
+  names unchanged: Python package `custom_rasterizer` and extension module
+  `custom_rasterizer_kernel`.
+- Keep device code in a HIP source and include HIP runtime plus the PyTorch HIP
+  stream header. Do not retain CUDA-only compiler flags.
+- Use portable C++17 and conservative HIP flags (`-O3`, `-std=c++17`). Let
+  PyTorch translate `PYTORCH_ROCM_ARCH` into the appropriate `--offload-arch`
+  arguments. Do not hard-code a host GPU.
+- If no architecture is supplied and no local GPU is discoverable, default to a
+  documented multi-architecture build for `gfx1100;gfx1200;gfx1201` rather than
+  silently producing an unusable wheel.
+- Verify exact face indices for non-boundary pixels, visible masks, depth derived
+  from barycentrics, and barycentric coordinates with a small numerical tolerance.
+  Rasterization edge rules can make shared-edge pixels ambiguous, so tests must
+  avoid treating a valid tie as a kernel failure.
+
+## Host facts affecting later phases
+
+- ROCm metadata: `7.1.1`; `hipcc`: `7.1.52801-9999` (Clang 21.1.8).
+- `/dev/kfd` and `/dev/dri` are absent in the current execution environment, so
+  `rocminfo` cannot enumerate a GPU.
+- System Python is 3.14.4 and has no `torch` installed.
+- Docker CLI 29.9.2 is present, but the current user cannot access the Docker
+  daemon socket.
+
+These are execution blockers for real GPU compilation/tests and Docker wheel
+validation, not results to be filled in or simulated.

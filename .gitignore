@@ -1,0 +1,26 @@
+# Build artifacts
+build/
+dist/
+*.egg-info/
+*.so
+*.o
+*.obj
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg
+
+# Reference / vendored source trees (research only, not part of the package)
+_ref_*/
+
+# Editors / OS
+.vscode/
+.idea/
+*.swp
+.DS_Store
+
+# Local scratch
+*.log
+tmp/

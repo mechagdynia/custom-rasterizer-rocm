@@ -1,0 +1,46 @@
+[build-system]
+requires = ["setuptools>=77", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "custom-rasterizer-rocm"
+version = "0.1.0"
+description = "Drop-in native ROCm/HIP port of Hunyuan3D custom_rasterizer"
+readme = "README.md"
+requires-python = ">=3.10"
+authors = [{name = "custom-rasterizer-rocm contributors"}]
+keywords = ["ROCm", "HIP", "PyTorch", "rasterizer", "Hunyuan3D", "ComfyUI"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Environment :: GPU",
+  "Intended Audience :: Developers",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: C++",
+  "Programming Language :: Python :: 3",
+  "Topic :: Multimedia :: Graphics :: 3D Rendering",
+]
+dependencies = [
+  "numpy",
+  "opencv-python-headless",
+  "Pillow",
+  "pygltflib",
+  "scipy",
+  "torch>=2.5",
+]
+license-files = ["LICENSE.txt"]
+
+[project.urls]
+Repository = "https://github.com/kijai/ComfyUI-Hunyuan3DWrapper"
+Issues = "https://github.com/kijai/ComfyUI-Hunyuan3DWrapper/issues"
+
+[tool.setuptools]
+include-package-data = true
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["custom_rasterizer*"]
+exclude = ["tests*", "benchmarks*", "scripts*", "_ref_*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"

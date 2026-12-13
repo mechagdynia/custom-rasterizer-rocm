@@ -1,0 +1,7 @@
+Tencent Hunyuan 3D 2.0 is licensed under the Tencent Hunyuan 3D 2.0
+Community License Agreement, Copyright © 2025 Tencent. All Rights Reserved.
+The trademark rights of “Tencent Hunyuan” are owned by Tencent or its affiliate.
+
+This distribution contains a modified native HIP port of the custom rasterizer.
+The files src/rasterizer.h, src/rasterizer.cpp, src/rasterizer_hip.hip, and
+src/rasterizer_cuda.cu carry notices describing the modifications.

@@ -1,0 +1,144 @@
+"""Build the drop-in custom_rasterizer_kernel extension for ROCm or CUDA."""
+
+from __future__ import annotations
+
+import os
+import re
+import sysconfig
+from pathlib import Path
+
+from setuptools import setup
+
+try:
+    import torch
+    from torch.utils.cpp_extension import (
+        BuildExtension,
+        CppExtension,
+        CUDAExtension,
+        library_paths,
+    )
+except ImportError as exc:  # pragma: no cover - exercised before pytest can load
+    raise RuntimeError(
+        "PyTorch must be installed before building custom-rasterizer-rocm. "
+        "Install the ROCm PyTorch wheel, then run "
+        "`python -m pip install --no-build-isolation .`."
+    ) from exc
+
+
+ROOT = Path(__file__).parent.resolve()
+DEFAULT_ROCM_ARCHES = ("gfx1100", "gfx1200", "gfx1201")
+
+
+def _normalise_rocm_arches(raw: str) -> str:
+    arches = [item for item in re.split(r"[;,\s]+", raw.strip()) if item]
+    if not arches:
+        raise RuntimeError("PYTORCH_ROCM_ARCH was set but contains no architectures")
+    for arch in arches:
+        if not re.fullmatch(r"gfx[0-9a-f]+(?::[A-Za-z0-9_+-]+)*", arch):
+            raise RuntimeError(f"Invalid ROCm architecture in PYTORCH_ROCM_ARCH: {arch!r}")
+    return ";".join(dict.fromkeys(arches))
+
+
+def _detect_rocm_arches() -> str:
+    configured = os.environ.get("PYTORCH_ROCM_ARCH")
+    if configured:
+        return _normalise_rocm_arches(configured)
+
+    detected: list[str] = []
+    if torch.cuda.is_available():
+        for device_index in range(torch.cuda.device_count()):
+            properties = torch.cuda.get_device_properties(device_index)
+            arch = getattr(properties, "gcnArchName", "").split(":", 1)[0]
+            if re.fullmatch(r"gfx[0-9a-f]+", arch) and arch not in detected:
+                detected.append(arch)
+
+    if not detected:
+        detected.extend(DEFAULT_ROCM_ARCHES)
+        print(
+            "No ROCm GPU was visible while building; using wheel fallback "
+            f"architectures: {';'.join(detected)}"
+        )
+
+    return ";".join(detected)
+
+
+def _rocm_sdk_dirs(suffix: str) -> list[Path]:
+    """Locate TheRock modular SDK directories (e.g. 'include' or 'lib')."""
+    purelib = Path(sysconfig.get_paths()["purelib"])
+    candidates = [
+        purelib / "_rocm_sdk_devel" / suffix,
+        purelib / "_rocm_sdk_core" / suffix,
+        purelib / "_rocm_sdk_libraries" / suffix,
+    ]
+    rocm_home = os.environ.get("ROCM_HOME") or os.environ.get("ROCM_PATH")
+    if rocm_home:
+        candidates.append(Path(rocm_home) / suffix)
+    return [path for path in candidates if path.is_dir()]
+
+
+def _rocm_devel_include_dirs() -> list[str]:
+    """Find headers supplied by TheRock's optional rocm-sdk-devel wheel."""
+    return [str(path) for path in _rocm_sdk_dirs("include")]
+
+
+def _rocm_devel_lib_dirs() -> list[str]:
+    """Find unversioned linker scripts shipped with rocm-sdk-devel.
+
+    The runtime-only wheels (rocm-sdk-core / rocm-sdk-libraries) contain
+    versioned shared objects such as libamdhip64.so.7 but no unversioned
+    libamdhip64.so, so `-lamdhip64` fails to resolve without these dirs.
+    """
+    return [str(path) for path in _rocm_sdk_dirs("lib")]
+
+
+is_rocm = torch.version.hip is not None
+is_cuda = torch.version.cuda is not None
+
+if is_rocm:
+    rocm_arches = _detect_rocm_arches()
+    os.environ["PYTORCH_ROCM_ARCH"] = rocm_arches
+    device_source = "src/rasterizer_hip.hip"
+    cxx_flags = ["/O2"] if os.name == "nt" else ["-O3"]
+    device_flags = ["-O3"]
+    extension_factory = CppExtension
+    rocm_lib_dirs = _rocm_devel_lib_dirs()
+    extension_kwargs = {
+        "library_dirs": [*rocm_lib_dirs, *library_paths(device_type="cuda")],
+        "libraries": ["amdhip64", "c10_hip", "torch_hip"],
+    }
+    backend_include_dirs = _rocm_devel_include_dirs()
+    print(f"Building native HIP extension for {rocm_arches} (PyTorch HIP {torch.version.hip})")
+elif is_cuda:
+    device_source = "src/rasterizer_cuda.cu"
+    cxx_flags = ["/O2"] if os.name == "nt" else ["-O3"]
+    device_flags = ["-O3"]
+    if os.name == "nt":
+        device_flags += ["-Xcompiler", "/Zc:preprocessor"]
+    extension_factory = CUDAExtension
+    extension_kwargs = {}
+    backend_include_dirs = []
+    print(f"Building CUDA compatibility extension (CUDA {torch.version.cuda})")
+else:
+    raise RuntimeError(
+        "custom-rasterizer-rocm needs a ROCm-enabled PyTorch build "
+        "(or CUDA PyTorch for the compatibility build)."
+    )
+
+
+extension = extension_factory(
+    name="custom_rasterizer_kernel",
+    sources=[
+        "src/rasterizer.cpp",
+        "src/grid_neighbor.cpp",
+        device_source,
+    ],
+    include_dirs=[str(ROOT / "src"), *backend_include_dirs],
+    extra_compile_args={"cxx": cxx_flags, "nvcc": device_flags},
+    **extension_kwargs,
+)
+
+
+setup(
+    ext_modules=[extension],
+    cmdclass={"build_ext": BuildExtension.with_options(use_ninja=True)},
+)

@@ -1,0 +1,26 @@
+{
+  "torch": "2.10.0+rocm7.1",
+  "torch_hip": "7.1.25424",
+  "gpu_available": false,
+  "mesh_vertices": 4096,
+  "mesh_faces": 7938,
+  "resolution": 512,
+  "results": [
+    {
+      "backend": "compiled_cpu",
+      "device": "cpu",
+      "median_ms": 13.644,
+      "min_ms": 13.495,
+      "peak_vram_mib": null,
+      "iterations": 5
+    },
+    {
+      "backend": "pure_pytorch_cpu",
+      "device": "cpu",
+      "median_ms": 20.338,
+      "min_ms": 16.199,
+      "peak_vram_mib": null,
+      "iterations": 5
+    }
+  ]
+}
