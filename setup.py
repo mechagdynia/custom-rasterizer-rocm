@@ -91,6 +91,40 @@ def _rocm_devel_lib_dirs() -> list[str]:
     return [str(path) for path in _rocm_sdk_dirs("lib")]
 
 
+def _rocm_runtime_rpath_flags() -> list[str]:
+    """Embed a portable RPATH so the built .so finds libamdhip64 at runtime.
+
+    The modular TheRock SDK wheels place libamdhip64.so.7 in
+    site-packages/_rocm_sdk_core/lib (plus _rocm_sdk_libraries/lib and
+    _rocm_sdk_devel/lib), which are *siblings* of the installed
+    custom_rasterizer_kernel*.so. Linking against those dirs only fixes
+    link time; without an RPATH, ld.so cannot resolve the dependency at
+    import time (PyTorch loads its libraries with RTLD_LOCAL and the
+    modular SDK dirs are not on the default loader path).
+
+    $ORIGIN-relative entries keep the wheel relocatable inside any
+    environment; absolute SDK dirs detected at build time and the classic
+    /opt/rocm lib dirs are appended as fallbacks. --enable-new-dtags emits
+    DT_RUNPATH (preferred by modern ld.so); $ORIGIN is passed through a
+    Python string so no shell/ninja expansion can blank it out.
+    """
+    flags = ["-Wl,--enable-new-dtags"]
+    origin_entries = [
+        "$ORIGIN/_rocm_sdk_core/lib",
+        "$ORIGIN/_rocm_sdk_libraries/lib",
+        "$ORIGIN/_rocm_sdk_devel/lib",
+        "$ORIGIN/torch/lib",
+    ]
+    fallback_entries = [
+        *(_rocm_devel_lib_dirs()),
+        "/opt/rocm/lib",
+        "/opt/rocm/lib64",
+    ]
+    for entry in [*origin_entries, *fallback_entries]:
+        flags.append(f"-Wl,-rpath,{entry}")
+    return flags
+
+
 is_rocm = torch.version.hip is not None
 is_cuda = torch.version.cuda is not None
 
@@ -105,6 +139,9 @@ if is_rocm:
     extension_kwargs = {
         "library_dirs": [*rocm_lib_dirs, *library_paths(device_type="cuda")],
         "libraries": ["amdhip64", "c10_hip", "torch_hip"],
+        # Runtime RPATH so the wheel resolves libamdhip64.so.* from the
+        # modular TheRock SDK dirs (or /opt/rocm) without LD_LIBRARY_PATH.
+        "extra_link_args": _rocm_runtime_rpath_flags(),
     }
     backend_include_dirs = _rocm_devel_include_dirs()
     print(f"Building native HIP extension for {rocm_arches} (PyTorch HIP {torch.version.hip})")
