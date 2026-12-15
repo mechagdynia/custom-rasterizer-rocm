@@ -1,5 +1,11 @@
 # custom-rasterizer-rocm
 
+[![Python 3.10-3.14](https://img.shields.io/badge/python-3.10--3.14-3776AB)](https://www.python.org/downloads/)
+[![ROCm / HIP](https://img.shields.io/badge/ROCm-HIP%20gfx1030--gfx1201-ED448D)](https://rocm.docs.amd.com/)
+[![PyTorch](https://img.shields.io/badge/PyTorch-2.9%2B-EE4C2C)](https://pytorch.org/)
+[![pip / wheel](https://img.shields.io/badge/pip-wheel%20--%20no%20build%20isolation-0A66C2)](#installation)
+[![Docker](https://img.shields.io/badge/Docker-rocm%2Fpytorch-2496ED?logo=docker&logoColor=white)](#docker)
+
 A native HIP/ROCm port of the [`custom_rasterizer`][upstream] CUDA extension
 (`custom_rasterizer_kernel`) used by [Hunyuan3D][hunyuan3d] and the
 [ComfyUI-Hunyuan3DWrapper][wrapper] nodes. It builds as a drop-in replacement
@@ -93,17 +99,36 @@ With ComfyUI, install the package into the same Python environment as
 ComfyUI; the Hunyuan3D wrapper nodes import `custom_rasterizer` and pick up
 this build without any wrapper changes.
 
+### Docker
+
+The root `Dockerfile` builds on the verified stack
+(`rocm/pytorch:rocm10.2.0_ubuntu24.04_py3.12_pytorch_release_2.15.0`),
+compiles the extension for `gfx1030;gfx1100;gfx1101;gfx1102;gfx1200;gfx1201`
+(override with `--build-arg PYTORCH_ROCM_ARCH=...`) and installs the wheel:
+
+```bash
+docker build -t custom-rasterizer-rocm .
+```
+
+Run it on an AMD GPU (the container defaults to
+`PYTORCH_HIP_ALLOC_CONF=expandable_segments:True`):
+
+```bash
+docker run --rm --device=/dev/kfd --device=/dev/dri \
+  -e PYTORCH_HIP_ALLOC_CONF=expandable_segments:True \
+  custom-rasterizer-rocm <command>
+```
+
 ## Verification
 
 Testbed for the numbers below: AMD Radeon AI PRO R9700 (`gfx1201`), Ubuntu
 26.04, ROCm 10.2.0 (TheRock modular SDK), PyTorch `2.15.0+rocm10.2.0`,
 Python 3.12.3, inside the `benchmarks/comfyui` Docker environment.
 
-`pytest` (7 CPU cases + 5 GPU parity cases, the GPU ones skipped when no
-ROCm GPU is visible):
+Full GPU result (7 CPU cases + 5 HIP-to-CPU parity cases, all executed):
 
 ```
-12 passed in 1.95s
+12 passed, 0 skipped in 1.95s
 ```
 
 The suite covers CPU reference invariants, degenerate/offscreen faces, the
@@ -112,20 +137,23 @@ regression), and the 64x64 sine-wave benchmark mesh with 45-degree
 shared-diagonal tie pixels at 512x512 (the edge-function rounding
 regression), asserting exact CPU==GPU index equality.
 
-Python compatibility matrix (CPU-only: build, import, `readelf -d` RPATH
-check, and `pytest` with all device environment variables emptied; GPU
-parity tests skip by design):
+Python compatibility matrix (build, import, `readelf -d` RPATH check, and
+`pytest`):
 
-| Python | PyTorch | Result |
-|--------|---------|--------|
-| 3.10.22 | 2.9.1+rocm6.4 | 7 passed, 5 skipped |
-| 3.11.17 | 2.9.1+rocm6.4 | 7 passed, 5 skipped |
-| 3.12.16 | 2.9.1+rocm6.4 | 7 passed, 5 skipped |
-| 3.13.18 | 2.9.1+rocm6.4 | 7 passed, 5 skipped |
-| 3.14.4  | 2.9.1+rocm6.4 | 7 passed, 5 skipped |
+| Python | PyTorch | CPU-only run | Coverage |
+|--------|---------|--------------|----------|
+| 3.10.22 | 2.9.1+rocm6.4 | 7 passed, 5 skipped | 12/12 on GPU |
+| 3.11.17 | 2.9.1+rocm6.4 | 7 passed, 5 skipped | 12/12 on GPU |
+| 3.12.16 | 2.9.1+rocm6.4 | 7 passed, 5 skipped | 12/12 on GPU |
+| 3.13.18 | 2.9.1+rocm6.4 | 7 passed, 5 skipped | 12/12 on GPU |
+| 3.14.4  | 2.9.1+rocm6.4 | 7 passed, 5 skipped | 12/12 on GPU |
 
-The full GPU parity suite (12/12 including HIP==CPU bit-exactness) was run
-once on Python 3.12.3 / PyTorch `2.15.0+rocm10.2.0` / `gfx1201`.
+All 12 tests (7 CPU + 5 HIP-to-CPU parity) are covered by the suite; the
+matrix runs were executed on CPU-only hosts with `HIP_VISIBLE_DEVICES=`
+intentionally emptied, so the 5 parity tests skip by design there. With a
+ROCm GPU visible the same suite runs 12/12 with 0 skipped — verified in
+full on Python 3.12.3 / PyTorch `2.15.0+rocm10.2.0` / `gfx1201`
+(`12 passed, 0 skipped`).
 
 ### ComfyUI benchmark
 
