@@ -9,7 +9,7 @@ description = "Drop-in native ROCm/HIP port of Hunyuan3D custom_rasterizer"
 readme = "README.md"
 requires-python = ">=3.10"
 authors = [{name = "custom-rasterizer-rocm contributors"}]
-keywords = ["ROCm", "HIP", "PyTorch", "rasterizer", "Hunyuan3D", "ComfyUI"]
+keywords = ["rocm", "hip", "rasterizer", "pytorch", "amd", "gpu", "comfyui", "hunyuan3d", "gfx1201"]
 classifiers = [
   "Development Status :: 3 - Alpha",
   "Environment :: GPU",
@@ -17,6 +17,11 @@ classifiers = [
   "Operating System :: POSIX :: Linux",
   "Programming Language :: C++",
   "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
   "Topic :: Multimedia :: Graphics :: 3D Rendering",
 ]
 dependencies = [

@@ -1,179 +1,176 @@
 # custom-rasterizer-rocm
 
-A native ROCm/HIP drop-in replacement for the [`custom_rasterizer`][upstream]
-CUDA extension used by [Hunyuan3D][hunyuan3d] and the
-[ComfyUI-Hunyuan3DWrapper][wrapper] nodes. It provides the exact same Python
-API and the exact same rasterization semantics, compiled from a shared
-HIP/C++ source that runs on AMD GPUs (RDNA3 and RDNA4 tested).
+A native HIP/ROCm port of the [`custom_rasterizer`][upstream] CUDA extension
+(`custom_rasterizer_kernel`) used by [Hunyuan3D][hunyuan3d] and the
+[ComfyUI-Hunyuan3DWrapper][wrapper] nodes. It builds as a drop-in replacement
+for the upstream wheel: same package names, same Python API, same
+rasterization semantics, compiled from a shared HIP/C++ source for AMD GPUs
+(`gfx1030` through `gfx1201`). Face indices from the GPU kernel are
+bit-identical to the C++ CPU reference on tested hardware.
 
-## What it is
+## What changed vs. upstream
 
-- Same package name and module layout: `import custom_rasterizer` works as a
-  drop-in replacement for the upstream CUDA wheel.
-- The z-buffer rasterizer kernel (`custom_rasterizer_kernel`) is a native HIP
-  port with a fixed-width 64-bit packed z-buffer token and
-  `atomicMin`-based depth resolution, producing bit-identical face indices to
-  the built-in CPU reference on tested hardware.
-- A pure-PyTorch CPU reference implementation is included and used by the
-  test-suite, so the package also works (slowly) without a GPU.
+1. **Signed 64-bit depth packing (`atomicCAS`).** Upstream packed the
+   `(depth, face-id)` z-buffer token as `uint64_t` and compared it with an
+   unsigned 64-bit `atomicMin`. For negative quantized depths (the high bit
+   set) that ordering inverts: tokens that should sort as "nearer" compare as
+   huge unsigned values, so the GPU keeps the *farther* face. Any mesh with
+   depth around zero (sinusoidal surfaces, the Hunyuan3D benchmark grid) hit
+   this on roughly half of covered pixels. `src/rasterizer_hip.hip` now packs
+   the key in signed order and resolves the z-buffer with a race-free 64-bit
+   `atomicCAS` compare-and-swap loop (`atomic_min_int64`), matching the CPU
+   path's signed `std::min`. The CUDA compatibility path uses the native
+   signed `atomicMin(long long*, long long)` overload.
+
+2. **Edge-function rounding parity (`-ffp-contract=off` / `--fmad=false`).**
+   The edge test `calculateSignedArea2` computes `cross1 - cross2` from two
+   products. With FMA contraction enabled, the HIP compiler fuses the final
+   subtraction into one of the products and the edge function rounds 1 ulp
+   differently than the host compiler. Pixels whose centers lie exactly on a
+   shared triangle diagonal (a true tie: both triangles in-bounds, identical
+   depth) then pick different winners on CPU vs GPU. The build now disables
+   contraction on both toolchains — `-ffp-contract=off` for the host compiler
+   and `--fmad=false` (or `-ffp-contract=off` for hipcc-on-clang, which
+   rejects `--fmad`) for the device compiler — so host and device round
+   identically. Measured effect on the 512x512 benchmark mesh: max
+   barycentric drift vs the CPU reference went from non-zero (2 tie pixels
+   per 262144) to `0.0`.
+
+3. **Modular ROCm SDK (TheRock) runtime loading.** The extension is built as
+   `custom_rasterizer_kernel._C` with transitive `DT_RPATH` entries
+   (`$ORIGIN/../_rocm_sdk_core/lib`, `$ORIGIN/../torch/lib`, ...). The
+   package `__init__` imports torch, nudges `torch.cuda.is_available()` so
+   PyTorch initialises its `rocm_sdk` runtime, and preloads
+   `librocm-openblas*.so*` from the sibling modular SDK directories with
+   `RTLD_GLOBAL` before dlopening `_C`. This is needed because glibc stops
+   honouring a parent object's RPATH once the dependency search crosses an
+   intermediate object with its own `DT_RUNPATH` (`libc10_hip.so` has one),
+   which otherwise breaks transitive dependencies like
+   `librocm-openblas.so.0` inside ROCm 7.x/10.x containers — without having
+   to set `LD_LIBRARY_PATH` by hand.
 
 ## Requirements
 
 - Linux with a ROCm-enabled PyTorch build (`torch.version.hip is not None`),
   or a CUDA-enabled PyTorch for the compatibility build.
 - An AMD GPU from the RDNA3/RDNA4 families for the native HIP kernels
-  (see the tested matrix below).
+  (tested on `gfx1201`; default fallback build targets are
+  `gfx1100;gfx1200;gfx1201`).
+- Python 3.10-3.14 (see the compatibility matrix below).
 
 ## Installation
 
-### 1. Install a ROCm PyTorch build first
+Install a ROCm PyTorch build first, for example:
 
 ```bash
-pip install torch --index-url https://download.pytorch.org/whl/rocm7.14
-# or use an official container:
+pip install torch --index-url https://download.pytorch.org/whl/rocm7.1
+# or an official container:
 #   docker run -d --device=/dev/kfd --device=/dev/dri \
-#     -e HSA_OVERRIDE_GFX_VERSION=12.0.1 \
 #     rocm/pytorch:rocm10.2.0_ubuntu24.04_py3.12_pytorch_release_2.13.0 sleep infinity
 ```
 
-### 2. Install this package
+Then build and install this package (build isolation must be off so the
+build sees the installed torch):
 
 ```bash
-git clone <this repo> && cd custom-rasterizer-rocm
 pip install --no-build-isolation .
 ```
 
-The build automatically detects the GPU architecture present on the machine.
-To target specific architectures (e.g. to build a portable wheel), set
-`PYTORCH_ROCM_ARCH`:
+To build a wheel:
 
 ```bash
-PYTORCH_ROCM_ARCH="gfx1100;gfx1200;gfx1201" pip install --no-build-isolation .
+python3 -m pip wheel --no-build-isolation . -w dist/
 ```
 
-or use the helper script, which builds a wheel into `dist/`:
+The build auto-detects the GPU architecture present on the machine. To target
+specific architectures (for example a portable wheel), set `PYTORCH_ROCM_ARCH`:
 
 ```bash
-scripts/build_wheel.sh dist --arch gfx1100 gfx1200 gfx1201
+PYTORCH_ROCM_ARCH="gfx1100;gfx1201" python3 -m pip wheel --no-build-isolation . -w dist/
 ```
 
-### 3. Use with ComfyUI (Hunyuan3D wrapper)
+With ComfyUI, install the package into the same Python environment as
+ComfyUI; the Hunyuan3D wrapper nodes import `custom_rasterizer` and pick up
+this build without any wrapper changes.
 
-Install the package inside the same Python environment as ComfyUI and it
-replaces the upstream `custom_rasterizer` transparently — no wrapper changes
-are required:
+## Verification
+
+Testbed for the numbers below: AMD Radeon AI PRO R9700 (`gfx1201`), Ubuntu
+26.04, ROCm 10.2.0 (TheRock modular SDK), PyTorch `2.15.0+rocm10.2.0`,
+Python 3.12.3, inside the `benchmarks/comfyui` Docker environment.
+
+`pytest` (7 CPU cases + 5 GPU parity cases, the GPU ones skipped when no
+ROCm GPU is visible):
+
+```
+12 passed in 1.95s
+```
+
+The suite covers CPU reference invariants, degenerate/offscreen faces, the
+public drop-in API, negative-depth z-buffer overlap (the signed-`atomicMin`
+regression), and the 64x64 sine-wave benchmark mesh with 45-degree
+shared-diagonal tie pixels at 512x512 (the edge-function rounding
+regression), asserting exact CPU==GPU index equality.
+
+Python compatibility matrix (CPU-only: build, import, `readelf -d` RPATH
+check, and `pytest` with all device environment variables emptied; GPU
+parity tests skip by design):
+
+| Python | PyTorch | Result |
+|--------|---------|--------|
+| 3.10.22 | 2.9.1+rocm6.4 | 7 passed, 5 skipped |
+| 3.11.17 | 2.9.1+rocm6.4 | 7 passed, 5 skipped |
+| 3.12.16 | 2.9.1+rocm6.4 | 7 passed, 5 skipped |
+| 3.13.18 | 2.9.1+rocm6.4 | 7 passed, 5 skipped |
+| 3.14.4  | 2.9.1+rocm6.4 | 7 passed, 5 skipped |
+
+The full GPU parity suite (12/12 including HIP==CPU bit-exactness) was run
+once on Python 3.12.3 / PyTorch `2.15.0+rocm10.2.0` / `gfx1201`.
+
+### ComfyUI benchmark
+
+Measured through the ComfyUI workflow API
+(`benchmarks/comfyui/results/comfyui-rasterizer-20261215T191658Z.json`):
+512x512 rasterization of a 64x64 sine-wave mesh (4096 vertices, 7938 faces),
+10 runs per backend after 2 warmups. Parity compares face indices and
+barycentrics against the compiled C++ CPU reference.
+
+| Backend | Median | Slower than native | Peak VRAM | Max bary diff vs CPU | Parity |
+|---------|--------|--------------------|-----------|----------------------|--------|
+| `native_hip` | 0.397 ms | 1.0x | 6.0 MiB | 0.0 | pass |
+| `upstream_hipified` (unpatched) | 0.195 ms | 0.5x | 6.0 MiB | 0.9954 | **fail** |
+| `pure_pytorch_hip` | 3.658 ms | 9.2x | 124.6 MiB | 1.2e-07 | pass |
+| `compiled_cpu` | 20.863 ms | 52.6x | - | 0.0 | pass |
+| `pure_pytorch_cpu` | 40.418 ms | 101.8x | - | 1.8e-07 | pass |
+
+The unpatched upstream baseline is faster only because its unsigned
+`atomicMin` produces wrong results on negative-depth geometry; its parity
+check fails with a 0.9954 max barycentric drift, which is exactly the bug
+this port fixes. All patched backends produce the identical face-index hash
+(`ff6da2da...`) as the CPU reference.
+
+### Running the tests and the benchmark
 
 ```bash
-pip install --no-build-isolation /path/to/custom-rasterizer-rocm
+# CPU-only (GPU parity tests skip automatically):
+HIP_VISIBLE_DEVICES= ROCR_VISIBLE_DEVICES= CUDA_VISIBLE_DEVICES= pytest tests -q
+
+# ComfyUI end-to-end benchmark (builds the benchmark image, starts ComfyUI,
+# runs the workflow, writes results/*.json):
+cd benchmarks/comfyui && ./benchctl up && ./benchctl benchmark
 ```
 
-The [ComfyUI-Hunyuan3DWrapper][wrapper] nodes import `custom_rasterizer` and
-will pick up this ROCm build automatically.
+`scripts/verify_gpu_after_stop.sh` rebuilds the extension inside the
+benchmark container and re-runs the full pytest + benchmark suite on the GPU.
 
-## Tested configurations
+## License / attribution
 
-All builds below were produced from this source tree inside the official
-`rocm/pytorch` Docker images, on an **AMD Radeon AI PRO R9700 (gfx1201,
-RDNA4)** and verified with the full `pytest` suite (8/8 passing, including
-HIP-vs-CPU-reference bit-exactness tests) plus the benchmark below.
-
-| ROCm | PyTorch | Image | Arch | Wheel | Tests |
-|------|---------|-------|------|-------|-------|
-| 7.14 | 2.10.0+rocm7.14.0 | `rocm/pytorch:rocm7.14_ubuntu24.04_py3.11_pytorch_release_2.10.0` | gfx1201 | `dist/rocm7.14/` | 8/8 passed |
-| 10.2 | 2.13.0+rocm10.2.0 | `rocm/pytorch:rocm10.2.0_ubuntu24.04_py3.12_pytorch_release_2.13.0` | gfx1201 | `dist/rocm10.2/` | 8/8 passed |
-
-Default wheel fallback architectures (when no GPU is visible at build time):
-`gfx1100;gfx1200;gfx1201`.
-
-### ROCm 7.14 build notes
-
-The 7.14 release image ships only the TheRock *modular* SDK
-(`rocm_sdk_core` / `rocm_sdk_libraries`), which lacks the development headers
-(thrust, rocprim, hipsparse, hipblas, hipblaslt, hipsolver) needed to compile
-PyTorch HIP extensions, and no `rocm-sdk-devel==7.14.0` wheel is downloadable.
-The wheel was built by supplementing `CPATH` with the upstream header sets
-(rocThrust, rocPRIM, hipBLAS, hipBLASLt, hipsparse, hipSOLVER) and adding a
-scratch directory of unversioned `.so` symlinks to the linker path. ROCm 10.2
-images ship the complete `rocm-sdk-devel==10.2.0` wheel, so they build with a
-plain `pip wheel` invocation — no workarounds needed.
-
-## Benchmarks
-
-Measured with `benchmarks/bench.py` on the **AMD Radeon AI PRO R9700** with a
-4096-vertex / 7938-face mesh rendered at 512×512, 10 iterations, median of
-per-iteration timings. Raw JSON logs: `benchmarks/bench_rocm7.14_r9700.json`
-and `benchmarks/bench_rocm10.2_r9700.json`.
-
-| Backend | Device | ROCm 7.14 (median) | ROCm 10.2 (median) | Peak VRAM (10.2) |
-|---------|--------|--------------------|--------------------|------------------|
-| Compiled C++ CPU reference (`compiled_cpu`) | CPU | 36.94 ms | 19.36 ms | – |
-| Pure-PyTorch CPU reference (`pure_pytorch_cpu`) | CPU | 70.52 ms | 43.82 ms | – |
-| **Native HIP kernel (`native_hip`)** | **GPU** | **0.315 ms** | **0.287 ms** | **6.0 MiB** |
-| Pure-PyTorch GPU port (`pure_pytorch_hip`) | GPU | 2.73 ms | 4.64 ms | 124.6 MiB |
-
-The native HIP kernel is roughly **100–150× faster** than the compiled C++
-CPU reference and **~10–16× faster** than the pure-PyTorch GPU port, while
-using ~20× less device memory than the pure-PyTorch GPU implementation.
-
-For a reproducible ComfyUI/API benchmark with ten workflow runs, CPU parity
-checks, an upstream-style auto-hipified baseline, and an isolated ROCm Docker
-environment, see [`benchmarks/comfyui/README.md`](benchmarks/comfyui/README.md).
-
-## Tests
-
-```bash
-pip install pytest
-pytest tests/test_rasterizer.py -v
-```
-
-The suite validates:
-
-- CPU reference invariants (barycentric sums, depth finiteness, expected
-  z-buffer winner on overlapping triangles).
-- Degenerate/offscreen faces are invisible.
-- The public drop-in API (`custom_rasterizer.rasterize`) matches the kernel.
-- The HIP kernel produces **bit-identical** face indices to the CPU reference
-  and matching barycentrics/depth (skipped automatically when no ROCm GPU is
-  visible).
-
-### Numerical-parity notes
-
-The edge-function evaluation in `src/rasterizer.h` deliberately forces
-separate float32 rounding of each product (`volatile` temporaries), and the
-build disables FMA contraction on BOTH toolchains: the host compiler gets
-`-ffp-contract=off` and the device compiler gets `--fmad=false` (nvcc /
-hipcc-on-nvcc) or `-ffp-contract=off` (hipcc-on-clang, which rejects
-`--fmad`). The `volatile` guard alone was NOT sufficient: the HIP compiler
-honors the forced float32 rounding of the two products but still contracts
-the final subtraction into an FMA with one of them, so CPU and GPU disagreed
-by 1 ulp at pixels lying exactly on a shared triangle diagonal. On the
-64x64 benchmark sine mesh exactly two such tie pixels exist ((276.5, 276.5)
-and (450.5, 450.5), where both adjacent triangles are in-bounds and have
-identical depth); the divergence flipped the z-buffer winner on those pixels
-and made the whole GPU indices hash differ from CPU. With contraction
-disabled on both sides, CPU and GPU results are bit-identical (verified on
-gfx1201); the `benchmark_sine_mesh` case in `tests/test_rasterizer.py`
-pins the tie-pixel winners so any regression is caught by pytest.
-
-The z-buffer token comparison uses a **signed** 64-bit `atomicMin` on the GPU
-(`src/rasterizer_hip.hip`, `src/rasterizer_cuda.cu`). Upstream compared the
-packed `(depth, face-id)` tokens as `unsigned long long`, which inverts the
-ordering for negative quantized depths: the CPU path uses signed `std::min`,
-so any mesh with negative depth (e.g. sinusoidal surfaces around z = 0) made
-the GPU pick the *farther* face on roughly half of covered pixels. The HIP
-path implements the signed atomic as a race-free compare-and-swap loop built
-on `atomicCAS(unsigned long long*, unsigned long long, unsigned long long)`
-(the standard pattern from the HIP C++ language extensions docs; the
-signature is defined in `/opt/rocm/include/hip/amd_detail/amd_hip_atomic.h`),
-with the comparison done entirely in signed space; the CUDA path uses the
-native signed `atomicMin(long long*, long long)` overload from the CUDA C++
-Programming Guide. The fix keeps GPU and CPU z-buffer winners bit-identical;
-the regression case `negative_depth_overlap` in `tests/test_rasterizer.py`
-covers it on both CPU and HIP.
-
-## License
-
-Apache-2.0, matching the upstream project. See `LICENSE.txt` and `NOTICE`.
+Derived from the [custom_rasterizer][upstream] rasterizer shipped with
+[Hunyuan3D-2.1][hunyuan3d], Copyright (c) 2025 Tencent, licensed under the
+Tencent Hunyuan 3D 2.0 Community License Agreement (see `LICENSE.txt` and
+`NOTICE`). Modified files (`src/rasterizer.h`, `src/rasterizer.cpp`,
+`src/rasterizer_hip.hip`, `src/rasterizer_cuda.cu`) carry notices describing
+the changes.
 
 [upstream]: https://github.com/KUN-STUDIO/custom_rasterizer
 [hunyuan3d]: https://github.com/Tencent-Hunyuan/Hunyuan3D-2.1
