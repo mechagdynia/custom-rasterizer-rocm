@@ -1,0 +1,43 @@
+# CodeRabbit review configuration for custom-rasterizer-rocm.
+language: en-US
+early_access: false
+
+reviews:
+  profile: assertive
+  auto_review:
+    enabled: true
+  path_instructions:
+    - path: "setup.py"
+      instructions: >
+        This build script pins the floating-point parity flags that make CPU and
+        GPU rasterization bit-identical: `-ffp-contract=off` for the host
+        compiler and the probed `--fmad=false` / `-ffp-contract=off` device
+        flags, plus `/O2 /fp:precise` on Windows (MSVC/clang-cl). Never weaken,
+        reorder, or remove these flags, and never add flags that re-enable FMA
+        contraction. Do not change the Linux ROCm/HIP or CUDA build paths;
+        Windows (`sys.platform == "win32"`) changes must stay additive and
+        platform-guarded.
+    - path: "custom_rasterizer_kernel/__init__.py"
+      instructions: >
+        The Linux import path preloads librocm-openblas with ctypes and
+        RTLD_GLOBAL; the Windows import path must instead register DLL search
+        directories with os.add_dll_directory (torch/lib, HIP SDK bin, CUDA
+        bin). Keep the two platform paths strictly separated behind
+        sys.platform guards; do not call ctypes.RTLD_GLOBAL-based code on
+        win32 and do not drop the os.add_dll_directory registration before
+        the `_C` import.
+    - path: ".github/workflows/**"
+      instructions: >
+        CI and publish workflows must keep working on both Linux and
+        windows-latest runners. Preserve OIDC Trusted Publishing exactly:
+        pypa/gh-action-pypi-publish@release/v1, environment pypi, and
+        permissions id-token: write on the publish job. Use cross-platform
+        shell blocks and paths; never hardcode POSIX-only paths in steps that
+        run on windows-latest, and never replace the OIDC flow with a stored
+        API token.
+    - path: "tests/test_platform_win32.py"
+      instructions: >
+        Platform tests must stay fully mocked (monkeypatch / unittest.mock)
+        and must not require Windows, a GPU, or ROCm to run. Do not let any
+        test in this file touch real DLL loading, torch.cuda, or device
+        environment variables.

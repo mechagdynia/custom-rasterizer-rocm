@@ -20,8 +20,15 @@ Why the wrapper exists (TheRock modular ROCm SDK, e.g. rocm/pytorch:rocm10.2):
 
 The wrapper therefore (1) imports torch, (2) on ROCm builds nudges
 ``torch.cuda.is_available()`` and preloads ``librocm-openblas*.so*`` from the
-sibling modular SDK directories with ``RTLD_GLOBAL``, and only then (3)
-imports and re-exports the ``_C`` extension.
+sibling modular SDK directories with ``RTLD_GLOBAL`` (Linux only), and only
+then (3) imports and re-exports the ``_C`` extension.
+
+On Windows (``sys.platform == "win32"``) there is no ``RTLD_GLOBAL`` /
+ld.so machinery: DLL resolution goes through the process DLL search path.
+The wrapper instead registers the torch ``lib`` directory plus the HIP SDK
+``bin`` and CUDA ``bin`` directories with ``os.add_dll_directory`` before
+importing ``_C``, so ``amdhip64.dll``, ``torch_hip.dll`` and their transitive
+dependencies resolve without touching ``PATH``.
 """
 
 from __future__ import annotations
@@ -42,6 +49,8 @@ __path__ = pkgutil.extend_path(__path__, __name__)
 
 import torch
 
+_DLL_DIRECTORY_HANDLES: list = []
+
 
 def _preload_rocm_openblas() -> None:
     """Preload modular-SDK openblas before the extension is dlopened.
@@ -52,6 +61,9 @@ def _preload_rocm_openblas() -> None:
     RTLD_GLOBAL makes the symbols available to every subsequently loaded
     object, which is exactly what the transitive librocblas/hipblas
     dependency needs when ld.so cannot reach the nested dirs itself.
+
+    Linux only: ``ctypes``/``RTLD_GLOBAL`` are ELF loader concepts; on
+    Windows the equivalent is handled by :func:`_register_windows_dll_dirs`.
     """
     site_packages = Path(__file__).resolve().parent
     search_dirs = [
@@ -71,7 +83,51 @@ def _preload_rocm_openblas() -> None:
                 pass
 
 
+def _windows_dll_search_dirs() -> list[Path]:
+    """Collect the DLL directories that must be registered on win32.
+
+    ``torch/lib`` always (torch_hip.dll, c10_hip.dll and their dependencies),
+    plus the HIP SDK ``bin`` (``HIP_PATH``, ``ROCM_PATH``/``ROCM_HOME``) and
+    CUDA toolkit ``bin`` (``CUDA_PATH``/``CUDA_HOME``) when present.
+    """
+    directories: list[Path] = [Path(torch.__file__).resolve().parent / "lib"]
+    for env_var in ("HIP_PATH", "ROCM_PATH", "ROCM_HOME"):
+        raw = os.environ.get(env_var)
+        if raw:
+            directories.append(Path(raw) / "bin")
+    for env_var in ("CUDA_PATH", "CUDA_HOME"):
+        raw = os.environ.get(env_var)
+        if raw:
+            directories.append(Path(raw) / "bin")
+    return directories
+
+
+def _register_windows_dll_dirs() -> None:
+    """Register DLL search directories for the extension import on Windows.
+
+    ``os.add_dll_directory`` (Python >= 3.8 on Windows) is the supported
+    replacement for editing ``PATH``: each registered directory is searched
+    when ``_C.pyd`` and its dependencies (amdhip64.dll, torch_hip.dll, ...)
+    are loaded. The returned handles are kept for the process lifetime.
+    """
+    for directory in _windows_dll_search_dirs():
+        if not directory.is_dir():
+            continue
+        try:
+            handle = os.add_dll_directory(str(directory))
+        except (OSError, AttributeError):
+            # Missing directory or platform without the API: not fatal.
+            continue
+        if handle is not None:
+            _DLL_DIRECTORY_HANDLES.append(handle)
+
+
 def _initialise_rocm_runtime() -> None:
+    if sys.platform == "win32":
+        # Windows: register DLL search directories instead of ELF preloading.
+        # Done unconditionally (also for CPU-only CUDA-on-Windows builds)
+        # because torch/lib may still be needed by the extension.
+        _register_windows_dll_dirs()
     if getattr(torch.version, "hip", None) is None:
         return
     # Trigger PyTorch's own rocm_sdk runtime initialisation. Safe on
@@ -81,7 +137,9 @@ def _initialise_rocm_runtime() -> None:
         torch.cuda.is_available()
     except Exception:
         pass
-    _preload_rocm_openblas()
+    if sys.platform != "win32":
+        # ELF-only preload path; Windows uses os.add_dll_directory above.
+        _preload_rocm_openblas()
 
 
 _initialise_rocm_runtime()

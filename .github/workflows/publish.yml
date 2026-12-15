@@ -5,8 +5,8 @@ on:
     types: [published]
 
 jobs:
-  build:
-    name: Build distribution
+  build-linux:
+    name: Build Linux wheel (ROCm)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -28,12 +28,37 @@ jobs:
       - name: Upload dist artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: dist
+          name: dist-linux
+          path: dist/
+
+  build-windows:
+    name: Build Windows wheel
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install ROCm PyTorch and build requirements
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "torch==2.9.1+rocm6.4" --index-url https://download.pytorch.org/whl/rocm6.4
+          python -m pip install build
+
+      - name: Build wheel and sdist
+        run: python -m build
+
+      - name: Upload dist artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-windows
           path: dist/
 
   publish:
     name: Publish release
-    needs: build
+    needs: [build-linux, build-windows]
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
@@ -42,8 +67,9 @@ jobs:
       - name: Download dist artifacts
         uses: actions/download-artifact@v4
         with:
-          name: dist
+          pattern: dist-*
           path: dist/
+          merge-multiple: true
 
       - name: Publish to PyPI (Trusted Publishing, OIDC)
         uses: pypa/gh-action-pypi-publish@release/v1
