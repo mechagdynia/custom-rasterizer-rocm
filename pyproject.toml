@@ -38,7 +38,7 @@ include-package-data = true
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["custom_rasterizer*"]
+include = ["custom_rasterizer*", "custom_rasterizer_kernel*"]
 exclude = ["tests*", "benchmarks*", "scripts*", "_ref_*"]
 
 [tool.pytest.ini_options]
