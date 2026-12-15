@@ -35,8 +35,8 @@ dependencies = [
 license-files = ["LICENSE.txt"]
 
 [project.urls]
-Repository = "https://github.com/kijai/ComfyUI-Hunyuan3DWrapper"
-Issues = "https://github.com/kijai/ComfyUI-Hunyuan3DWrapper/issues"
+Repository = "https://github.com/mechagdynia/custom-rasterizer-rocm"
+Issues = "https://github.com/mechagdynia/custom-rasterizer-rocm/issues"
 
 [tool.setuptools]
 include-package-data = true

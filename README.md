@@ -163,6 +163,28 @@ cd benchmarks/comfyui && ./benchctl up && ./benchctl benchmark
 `scripts/verify_gpu_after_stop.sh` rebuilds the extension inside the
 benchmark container and re-runs the full pytest + benchmark suite on the GPU.
 
+## PyPI publishing
+
+Releases are published to PyPI through Trusted Publishing (OIDC): publishing
+`.github/workflows/publish.yml` runs on `release: published`, builds the
+wheel/sdist against a ROCm PyTorch wheel, and uploads with
+`pypa/gh-action-pypi-publish@release/v1` inside the `pypi` environment
+(`permissions: id-token: write`). No API token is stored anywhere.
+
+The pending publisher configuration on pypi.org (one-time, requires repo
+admin access to complete):
+
+| Setting | Value |
+|---------|-------|
+| PyPI project name | `custom-rasterizer-rocm` |
+| Owner | `mechagdynia` |
+| Repository name | `custom-rasterizer-rocm` |
+| Workflow name | `publish.yml` |
+| Environment name | `pypi` |
+
+Until that pending publisher is registered, the publish job will fail its
+OIDC exchange; the build job and CI remain unaffected.
+
 ## License / attribution
 
 Derived from the [custom_rasterizer][upstream] rasterizer shipped with
