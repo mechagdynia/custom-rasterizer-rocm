@@ -29,8 +29,16 @@ from __future__ import annotations
 import ctypes
 import glob
 import os
+import pkgutil
 import sys
 from pathlib import Path
+
+# Safety net for flat-layout source shadowing (see pypa/cibuildwheel#1534):
+# if Python is started from an unbuilt repository root that contains a
+# custom_rasterizer_kernel/ directory without the compiled _C*.so, extend
+# __path__ with any sibling directories providing the same package so
+# `from . import _C` still locates the built extension in site-packages.
+__path__ = pkgutil.extend_path(__path__, __name__)
 
 import torch
 

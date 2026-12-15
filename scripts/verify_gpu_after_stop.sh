@@ -68,8 +68,13 @@ docker compose --project-directory "${BENCH_DIR}" --file "${BENCH_DIR}/compose.y
 
 # ---------------------------------------------------------------------------
 # 3. Prove which extension the image will use, then run the full pytest
-#    suite on the GPU inside the rebuilt image from a CLEAN copy of the
-#    source (no stale repo-root .so files, no root-owned build/ dir).
+#    suite on the GPU inside the rebuilt image.
+#
+#    CRITICAL: copy ONLY tests/ into the container and run pytest with
+#    -P (PYTHONSAFEPATH). Copying the unbuilt source tree would let
+#    CWD-shadowing pick /tmp/verify_tests/../custom_rasterizer_kernel
+#    (no _C*.so there) instead of the wheel installed in the image's
+#    site-packages (PyPA flat-layout source shadowing, pypa/cibuildwheel#1534).
 # ---------------------------------------------------------------------------
 log "Running full pytest suite (incl. HIP<->CPU parity) on the GPU"
 docker run --rm \
@@ -77,33 +82,28 @@ docker run --rm \
     --group-add video \
     -e HIP_VISIBLE_DEVICES=0 \
     -e ROCR_VISIBLE_DEVICES=0 \
-    -v "${PROJECT_ROOT}:/work:ro" \
+    -e PYTHONSAFEPATH=1 \
+    -v "${PROJECT_ROOT}/tests:/verify_tests:ro" \
     "${IMAGE}" \
     bash -c '
         set -euo pipefail
         python3 -m pip install --quiet pytest pygltflib opencv-python-headless
-        # Clean copy: the read-only mount may contain stale local .so
-        # artifacts and a root-owned build/ tree; never import from there.
-        rm -rf /tmp/verify_src && mkdir -p /tmp/verify_src
-        tar -C /work --exclude=./build --exclude=./dist --exclude=./_ref_wrapper \
-            --exclude=./_ref_pytorch_rocm --exclude=./.git --exclude="__pycache__" \
-            -cf - . | tar -C /tmp/verify_src -xf -
-        cd /tmp/verify_src
-        rm -f custom_rasterizer_kernel*.so
-        python3 -c "import torch; assert torch.cuda.is_available(), \"GPU not visible inside container\"; print(torch.__version__, torch.version.hip)"
-        python3 - <<PYEOF
+        # Pre-import check from /tmp with -P: resolves custom_rasterizer_kernel
+        # exclusively from site-packages (the wheel compiled into this image).
+        cd /tmp
+        python3 -P -c "import torch; assert torch.cuda.is_available(), \"GPU not visible inside container\"; print(torch.__version__, torch.version.hip)"
+        python3 -P - <<PYEOF
 import custom_rasterizer_kernel as k
 path = k.__file__
 print("extension module:", path)
-# The repo ships prebuilt .so files at its root for convenience; if one of
-# them got imported instead of the wheel built into this image, fail loudly.
-if path.startswith("/tmp/verify_src") or path.startswith("/work"):
+print("compiled _C:", k._C.__file__)
+if path.startswith("/verify_tests") or path.startswith("/work"):
     raise SystemExit(
-        f"[FAIL] imported a stale repo-root .so: {path}; "
-        "expected the copy installed into the image site-packages"
+        f"[FAIL] imported a source-tree copy instead of the installed wheel: {path}"
     )
 PYEOF
-        python3 -m pytest tests/test_rasterizer.py -v -p no:cacheprovider
+        # -P keeps CWD off sys.path; tests import only installed packages.
+        python3 -P -m pytest -v /verify_tests/test_rasterizer.py -p no:cacheprovider
     '
 log "pytest suite passed"
 
