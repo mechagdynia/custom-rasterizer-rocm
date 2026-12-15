@@ -12,6 +12,13 @@ ENV PIP_DISABLE_PIP_VERSION_CHECK=1 \
 COPY benchmarks/comfyui/comfyui-requirements.txt /tmp/comfyui-requirements.txt
 RUN python3 -m pip install -r /tmp/comfyui-requirements.txt
 
+# Cache-buster: this ARG is not referenced by any instruction, so changing it
+# (the verify script passes the current epoch seconds) invalidates this layer
+# and every layer below it, while everything ABOVE it - including the expensive
+# comfyui-requirements pip install - stays cached.  This replaces the old
+# full --no-cache build (~10 min) with a ~1 min rebuild.
+ARG SOURCE_CACHE_BUSTER=0
+
 COPY . /opt/custom-rasterizer-rocm
 RUN python3 -m pip install --no-build-isolation /opt/custom-rasterizer-rocm \
     && cd /opt/custom-rasterizer-rocm/benchmarks/baselines/upstream_hipified \

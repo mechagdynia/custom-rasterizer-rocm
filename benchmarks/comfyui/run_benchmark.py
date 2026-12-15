@@ -22,6 +22,17 @@ DEFAULT_BACKENDS = (
     "compiled_cpu",
     "pure_pytorch_cpu",
 )
+# Backends built from the PATCHED sources: they must match the CPU reference.
+# upstream_hipified is intentionally built from the vendored UNPATCHED upstream
+# sources (benchmarks/baselines/upstream_hipified/vendor_upstream_source, which
+# keep the unsigned 64-bit atomicMin z-buffer bug), so on negative-depth meshes
+# it is EXPECTED to differ from the CPU reference and must not gate the exit code.
+EXPECTED_TO_MATCH_CPU = (
+    "native_hip",
+    "pure_pytorch_hip",
+    "compiled_cpu",
+    "pure_pytorch_cpu",
+)
 
 
 def request_json(url: str, method: str = "GET", payload=None, timeout: float = 30.0):
@@ -201,7 +212,8 @@ def main() -> int:
     output.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     print(f"\nSaved: {output}")
     print(json.dumps({"summaries": summaries, "speedups": speedups}, indent=2))
-    return 0 if all(summary["parity_pass"] for summary in summaries.values()) else 2
+    parity_backends = [name for name in summaries if name in EXPECTED_TO_MATCH_CPU]
+    return 0 if all(summaries[name]["parity_pass"] for name in parity_backends) else 2
 
 
 if __name__ == "__main__":

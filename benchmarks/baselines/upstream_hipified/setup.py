@@ -1,21 +1,27 @@
-"""Build the CUDA compatibility source through PyTorch's ROCm hipify path.
+"""Build the UNPATCHED upstream CUDA sources through PyTorch's ROCm hipify path.
 
 This benchmark-only extension intentionally uses CUDAExtension with the .cu
 source.  On ROCm, PyTorch hipifies it in the same way as the upstream
 custom_rasterizer build.
+
+The sources are vendored verbatim in ``vendor_upstream_source/`` (snapshot of
+``hy3dgen/texgen/custom_rasterizer/lib/custom_rasterizer_kernel``).  They
+deliberately KEEP the original upstream z-buffer bug
+(``#define INT64 uint64_t`` plus the unsigned 64-bit ``atomicMin`` in
+rasterizer_gpu.cu) so the ``upstream_hipified`` backend measures the real
+upstream behaviour.  Do NOT "fix" this baseline by copying files from ``src/``
+- that would silently turn the baseline into the patched kernel and destroy
+the meaning of the benchmark comparison.
 """
 
-import shutil
 from pathlib import Path
 
 from setuptools import setup
 from torch.utils.cpp_extension import BuildExtension, CUDAExtension
 
 
-ROOT = Path(__file__).resolve().parents[3]
-BUILD_SOURCE = Path(__file__).resolve().parent / "build_source"
-BUILD_SOURCE.mkdir(exist_ok=True)
-shutil.copyfile(ROOT / "src/rasterizer_cuda.cu", BUILD_SOURCE / "rasterizer_gpu.cu")
+HERE = Path(__file__).resolve().parent
+VENDOR = HERE / "vendor_upstream_source"
 
 
 setup(
@@ -25,11 +31,11 @@ setup(
         CUDAExtension(
             "custom_rasterizer_upstream_kernel",
             [
-                str(ROOT / "src/rasterizer.cpp"),
-                str(ROOT / "src/grid_neighbor.cpp"),
-                str(BUILD_SOURCE / "rasterizer_gpu.cu"),
+                str(VENDOR / "rasterizer.cpp"),
+                str(VENDOR / "grid_neighbor.cpp"),
+                str(VENDOR / "rasterizer_gpu.cu"),
             ],
-            include_dirs=[str(ROOT / "src")],
+            include_dirs=[str(VENDOR)],
             extra_compile_args={"cxx": ["-O3"], "nvcc": ["-O3"]},
         )
     ],
