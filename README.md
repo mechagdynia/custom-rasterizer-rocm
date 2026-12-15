@@ -139,10 +139,21 @@ The suite validates:
 ### Numerical-parity notes
 
 The edge-function evaluation in `src/rasterizer.h` deliberately forces
-separate float32 rounding of each product (`volatile` temporaries) so the GPU
-compiler cannot contract `a*b - c*d` into an FMA. Without this, pixels lying
-exactly on a triangle edge can flip visibility between CPU and GPU builds;
-with it, CPU and GPU results are bit-identical (verified on gfx1201).
+separate float32 rounding of each product (`volatile` temporaries), and the
+build disables FMA contraction on BOTH toolchains: the host compiler gets
+`-ffp-contract=off` and the device compiler gets `--fmad=false` (nvcc /
+hipcc-on-nvcc) or `-ffp-contract=off` (hipcc-on-clang, which rejects
+`--fmad`). The `volatile` guard alone was NOT sufficient: the HIP compiler
+honors the forced float32 rounding of the two products but still contracts
+the final subtraction into an FMA with one of them, so CPU and GPU disagreed
+by 1 ulp at pixels lying exactly on a shared triangle diagonal. On the
+64x64 benchmark sine mesh exactly two such tie pixels exist ((276.5, 276.5)
+and (450.5, 450.5), where both adjacent triangles are in-bounds and have
+identical depth); the divergence flipped the z-buffer winner on those pixels
+and made the whole GPU indices hash differ from CPU. With contraction
+disabled on both sides, CPU and GPU results are bit-identical (verified on
+gfx1201); the `benchmark_sine_mesh` case in `tests/test_rasterizer.py`
+pins the tie-pixel winners so any regression is caught by pytest.
 
 The z-buffer token comparison uses a **signed** 64-bit `atomicMin` on the GPU
 (`src/rasterizer_hip.hip`, `src/rasterizer_cuda.cu`). Upstream compared the

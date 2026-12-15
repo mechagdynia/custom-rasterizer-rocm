@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
+import subprocess
 import sysconfig
 from pathlib import Path
 
@@ -91,6 +93,38 @@ def _rocm_devel_lib_dirs() -> list[str]:
     return [str(path) for path in _rocm_sdk_dirs("lib")]
 
 
+def _device_no_fma_flags() -> list[str]:
+    """Return the device-compiler flag that disables FMA contraction.
+
+    The edge-function evaluation in src/rasterizer.h must round bit-identically
+    on host and device (see the comment there); with FMA contraction enabled
+    the HIP compiler fuses the final subtraction with one product and pixels
+    exactly on a shared triangle diagonal pick a different winner than the CPU.
+
+    * nvcc / hipcc-on-nvcc use ``--fmad=false``.
+    * hipcc-on-clang (ROCm's clang-based hipcc) rejects ``--fmad`` and
+      forwards unknown options to clang++, whose spelling is
+      ``-ffp-contract=off``.
+    """
+    hipcc = shutil.which("hipcc")
+    if hipcc:
+        try:
+            probe = subprocess.run(
+                [hipcc, "--fmad=false", "-x", "hip", "-nocudalib", "-c", "-", "-o", os.devnull],
+                input="",
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            if probe.returncode == 0:
+                return ["--fmad=false"]
+        except (OSError, subprocess.SubprocessError):
+            pass
+        return ["-ffp-contract=off"]
+    # Plain nvcc (CUDA PyTorch compatibility builds).
+    return ["--fmad=false"]
+
+
 def _rocm_runtime_rpath_flags() -> list[str]:
     """Embed a portable RPATH so the built _C*.so finds ROCm libs at runtime.
 
@@ -147,8 +181,13 @@ if is_rocm:
     rocm_arches = _detect_rocm_arches()
     os.environ["PYTORCH_ROCM_ARCH"] = rocm_arches
     device_source = "src/rasterizer_hip.hip"
-    cxx_flags = ["/O2"] if os.name == "nt" else ["-O3"]
-    device_flags = ["-O3"]
+    # -ffp-contract=off / -fcf-protection-equivalent fmad flag: disable FMA
+    # contraction so the edge-function rounding in rasterizer.h is identical
+    # on host and device (see the comment there). The device flag differs per
+    # compiler: hipcc-on-clang forwards unknown options to clang++ (which
+    # uses -ffp-contract=), while hipcc-on-nvcc and nvcc use --fmad=false.
+    cxx_flags = ["/O2"] if os.name == "nt" else ["-O3", "-ffp-contract=off"]
+    device_flags = ["-O3"] + _device_no_fma_flags()
     extension_factory = CppExtension
     rocm_lib_dirs = _rocm_devel_lib_dirs()
     extension_kwargs = {
@@ -162,8 +201,8 @@ if is_rocm:
     print(f"Building native HIP extension for {rocm_arches} (PyTorch HIP {torch.version.hip})")
 elif is_cuda:
     device_source = "src/rasterizer_cuda.cu"
-    cxx_flags = ["/O2"] if os.name == "nt" else ["-O3"]
-    device_flags = ["-O3"]
+    cxx_flags = ["/O2"] if os.name == "nt" else ["-O3", "-ffp-contract=off"]
+    device_flags = ["-O3"] + _device_no_fma_flags()
     if os.name == "nt":
         device_flags += ["-Xcompiler", "/Zc:preprocessor"]
     extension_factory = CUDAExtension

@@ -84,11 +84,41 @@ def _negative_depth_overlap() -> tuple[torch.Tensor, torch.Tensor]:
     return vertices, faces
 
 
+def _benchmark_sine_mesh(size: int = 64) -> tuple[torch.Tensor, torch.Tensor]:
+    # EXACT replica of benchmarks/comfyui/custom_node/__init__.py::_make_grid:
+    # the sine-wave grid the ComfyUI benchmark rasterizes at 512x512. On this
+    # mesh exactly two pixel centers ((276.5, 276.5) and (450.5, 450.5)) lie
+    # precisely on the diagonal shared by two adjacent triangles, where both
+    # triangles are in-bounds and have identical depth (a true z-tie). The
+    # host and HIP compilers used to round the edge function differently
+    # (FMA contraction of `a*b - c*d`), so the GPU picked the neighbouring
+    # triangle on those pixels and the whole indices hash diverged from CPU
+    # (5cc97936... vs ff6da2da...). With FMA contraction disabled on both
+    # toolchains (setup.py: -ffp-contract=off / --fmad=false or
+    # -ffp-contract=off for hipcc-on-clang) both backends must agree exactly.
+    axis = torch.linspace(-0.98, 0.98, size)
+    xx, yy = torch.meshgrid(axis, axis, indexing="ij")
+    zz = 0.18 * torch.sin(xx * 4.0) * torch.cos(yy * 3.0)
+    vertices = torch.stack([xx, yy, zz, torch.ones_like(xx)], dim=-1).reshape(-1, 4)
+    faces = []
+    for row in range(size - 1):
+        for col in range(size - 1):
+            first = row * size + col
+            faces.extend(
+                [
+                    [first, first + 1, first + size + 1],
+                    [first, first + size + 1, first + size],
+                ]
+            )
+    return vertices.contiguous(), torch.tensor(faces, dtype=torch.int32).contiguous()
+
+
 CASES = {
     "simple_triangle": (_simple_triangle, (73, 61)),
     "dense_grid": (_dense_grid, (128, 96)),
     "overlapping_zbuffer": (_overlapping_triangles, (79, 79)),
     "negative_depth_overlap": (_negative_depth_overlap, (79, 79)),
+    "benchmark_sine_mesh": (_benchmark_sine_mesh, (512, 512)),
 }
 
 
@@ -164,6 +194,20 @@ def test_cpu_reference_invariants(case_name: str) -> None:
         interior = findices[10:-10, 10:-10]
         assert torch.all(interior[interior > 0] == 1)
         assert (interior > 0).any()
+
+    if case_name == "benchmark_sine_mesh":
+        # Pin the exact shared-edge tie winners on the benchmark mesh. These
+        # two pixel centers lie exactly on the diagonal shared by adjacent
+        # triangles; any change to the edge-function rounding (e.g. FMA
+        # contraction re-enabled on either toolchain) flips them to the
+        # neighbouring face and the GPU hash diverges from CPU.
+        assert int(findices[276, 276]) == 4353
+        assert int(findices[450, 450]) == 7041
+        # The tie pixels must keep valid (summing to one) barycentrics.
+        for y, x in ((276, 276), (450, 450)):
+            bary = barycentric[y, x]
+            assert torch.allclose(bary.sum(), torch.tensor(1.0), atol=2e-5, rtol=2e-5)
+            assert bool((bary >= 0).all())
 
 
 def test_degenerate_and_offscreen_faces_are_invisible() -> None:
