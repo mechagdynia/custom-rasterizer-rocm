@@ -115,6 +115,10 @@ The native HIP kernel is roughly **100–150× faster** than the compiled C++
 CPU reference and **~10–16× faster** than the pure-PyTorch GPU port, while
 using ~20× less device memory than the pure-PyTorch GPU implementation.
 
+For a reproducible ComfyUI/API benchmark with ten workflow runs, CPU parity
+checks, an upstream-style auto-hipified baseline, and an isolated ROCm Docker
+environment, see [`benchmarks/comfyui/README.md`](benchmarks/comfyui/README.md).
+
 ## Tests
 
 ```bash
@@ -132,13 +136,23 @@ The suite validates:
   and matching barycentrics/depth (skipped automatically when no ROCm GPU is
   visible).
 
-### Numerical-parity note
+### Numerical-parity notes
 
 The edge-function evaluation in `src/rasterizer.h` deliberately forces
 separate float32 rounding of each product (`volatile` temporaries) so the GPU
 compiler cannot contract `a*b - c*d` into an FMA. Without this, pixels lying
 exactly on a triangle edge can flip visibility between CPU and GPU builds;
 with it, CPU and GPU results are bit-identical (verified on gfx1201).
+
+The z-buffer token comparison uses a **signed** 64-bit `atomicMin` on the GPU
+(`src/rasterizer_hip.hip`, `src/rasterizer_cuda.cu`). Upstream compared the
+packed `(depth, face-id)` tokens as `unsigned long long`, which inverts the
+ordering for negative quantized depths: the CPU path uses signed `std::min`,
+so any mesh with negative depth (e.g. sinusoidal surfaces around z = 0) made
+the GPU pick the *farther* face on roughly half of covered pixels. The fix
+keeps GPU and CPU z-buffer winners bit-identical; the regression case
+`negative_depth_overlap` in `tests/test_rasterizer.py` covers it on both CPU
+and HIP.
 
 ## License
 

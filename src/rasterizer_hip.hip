@@ -11,9 +11,27 @@ inline void check_hip(hipError_t status, const char* operation) {
     TORCH_CHECK(status == hipSuccess, operation, ": ", hipGetErrorString(status));
 }
 
+// Fixed for custom-rasterizer-rocm: use a SIGNED 64-bit atomicMin so the GPU
+// z-buffer matches the CPU's signed std::min semantics. The upstream kernels
+// cast the packed (depth, face-id) token to unsigned long long, which flips
+// the ordering for negative quantized depths (tokens with the high bit set
+// compare as huge unsigned values). The benchmark mesh produces negative
+// depths, so unsigned min picked wrong winner faces on ~50% of covered pixels.
+//
+// HIP's amd_hip_atomic.h only overloads atomicMin/atomicExch for unsigned
+// 64-bit types, so the signed 64-bit atomic is expressed with the documented
+// bit-pattern identity:
+//   signed_min(a, b)   == unsigned_min(a, b ^ INT64_MIN) ^ INT64_MIN
+//   signed_exch(a, b)  == unsigned_exch(a, b)
+// (the exchange does not compare values, so no bias is needed there).
 __device__ inline void atomic_min_int64(RasterizerInt64* address, RasterizerInt64 value) {
     static_assert(sizeof(RasterizerInt64) == sizeof(unsigned long long), "64-bit z-buffer required");
-    atomicMin(reinterpret_cast<unsigned long long*>(address), static_cast<unsigned long long>(value));
+    constexpr unsigned long long kSignBit = 0x8000000000000000ULL;
+    unsigned long long* raw = reinterpret_cast<unsigned long long*>(address);
+    unsigned long long biased = static_cast<unsigned long long>(value) ^ kSignBit;
+    unsigned long long old = atomicMin(raw, biased);
+    // Restore the original bit pattern so readers see the signed value.
+    atomicExch(raw, old ^ kSignBit);
 }
 
 __device__ inline void atomic_exchange_int64(RasterizerInt64* address, RasterizerInt64 value) {

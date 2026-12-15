@@ -1,0 +1,46 @@
+name: custom-rasterizer-comfy-benchmark
+
+services:
+  comfy:
+    image: custom-rasterizer-comfy-benchmark:${IMAGE_TAG:-rocm10.2-py312}
+    build:
+      context: ../..
+      dockerfile: benchmarks/comfyui/Dockerfile
+      args:
+        BASE_IMAGE: ${BASE_IMAGE:-rocm/pytorch:rocm10.2.0_ubuntu24.04_py3.12_pytorch_release_2.15.0@sha256:fe66c7b7b2d746d028471685eab44b399c8a31b89a66bf5ca6c6473cd5432fb1}
+        PYTORCH_ROCM_ARCH: ${PYTORCH_ROCM_ARCH:-gfx1201}
+    devices:
+      - /dev/kfd:/dev/kfd
+      - /dev/dri:/dev/dri
+    group_add:
+      - video
+    cap_add:
+      - SYS_PTRACE
+    security_opt:
+      - seccomp=unconfined
+    ipc: host
+    shm_size: 8gb
+    ports:
+      - 127.0.0.1:${COMFY_BENCH_PORT:-8199}:8188
+    environment:
+      HIP_VISIBLE_DEVICES: ${HIP_VISIBLE_DEVICES:-0}
+      ROCR_VISIBLE_DEVICES: ${ROCR_VISIBLE_DEVICES:-0}
+      PYTORCH_ROCM_ARCH: ${PYTORCH_ROCM_ARCH:-gfx1201}
+    volumes:
+      - ../../../comfy_docker_new:/workspace/ComfyUI:ro
+      - comfy-benchmark-runtime:/workspace/runtime
+      - ./custom_node:/workspace/runtime/custom_nodes/rasterizer_benchmark:ro
+    healthcheck:
+      test:
+        - CMD
+        - python3
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8188/system_stats', timeout=3).read()"
+      interval: 5s
+      timeout: 4s
+      retries: 36
+      start_period: 20s
+    restart: "no"
+
+volumes:
+  comfy-benchmark-runtime:

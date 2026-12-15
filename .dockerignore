@@ -1,0 +1,10 @@
+.git
+.pytest_cache
+__pycache__
+*.egg-info
+*.pyc
+*.so
+_ref_*
+build
+dist
+benchmarks/comfyui/results/*.json

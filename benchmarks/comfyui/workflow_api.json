@@ -1,0 +1,11 @@
+{
+  "1": {
+    "class_type": "RasterizerBackendBenchmark",
+    "inputs": {
+      "backend": "native_hip",
+      "mesh_size": 64,
+      "resolution": 512,
+      "nonce": 0
+    }
+  }
+}

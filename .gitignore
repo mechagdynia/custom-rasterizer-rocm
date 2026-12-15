@@ -24,3 +24,8 @@ _ref_*/
 # Local scratch
 *.log
 tmp/
+
+# Generated ComfyUI benchmark reports
+benchmarks/comfyui/results/*.json
+benchmarks/baselines/upstream_hipified/build_source/
+benchmarks/comfyui/.env

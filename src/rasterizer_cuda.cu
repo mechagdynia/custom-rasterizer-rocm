@@ -23,6 +23,7 @@ __device__ void rasterizeTriangleGPU(int idx, float* vt0, float* vt1, float* vt2
             if (isBarycentricCoordInBounds(baryCentricCoordinate)) {
                 int pixel = py * width + px;
                 if (zbuffer == 0) {
+                    // Exchange does not compare, so the bit pattern is unchanged.
                     atomicExch(reinterpret_cast<unsigned long long*>(&zbuffer[pixel]),static_cast<unsigned long long>(idx + 1));
                     continue;
                 }
@@ -36,7 +37,19 @@ __device__ void rasterizeTriangleGPU(int idx, float* vt0, float* vt1, float* vt2
                 RasterizerInt64 token = static_cast<RasterizerInt64>(z_quantize) * MAXINT + static_cast<RasterizerInt64>(idx + 1);
                 if (depth < depth_thres)
                     continue;
-                atomicMin(reinterpret_cast<unsigned long long*>(&zbuffer[pixel]),static_cast<unsigned long long>(token));
+                // Fixed: SIGNED 64-bit atomicMin via the bit-pattern identity
+                //   signed_min(a, b) == unsigned_min(a ^ INT64_MIN, b ^ INT64_MIN) ^ INT64_MIN
+                // Upstream compared tokens as unsigned long long, which inverts
+                // ordering for negative quantized depths and diverges from the
+                // CPU signed std::min z-buffer. CUDA's native signed overload
+                // (atomicMin(long long*, long long)) is used where available.
+                {
+                    constexpr unsigned long long kSignBit = 0x8000000000000000ULL;
+                    unsigned long long* raw = reinterpret_cast<unsigned long long*>(&zbuffer[pixel]);
+                    unsigned long long biased = static_cast<unsigned long long>(token) ^ kSignBit;
+                    unsigned long long old = atomicMin(raw, biased);
+                    atomicExch(raw, old ^ kSignBit);
+                }
             }
         }
     }

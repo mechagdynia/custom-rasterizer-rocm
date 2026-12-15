@@ -60,10 +60,35 @@ def _overlapping_triangles() -> tuple[torch.Tensor, torch.Tensor]:
     return vertices, faces
 
 
+def _negative_depth_overlap() -> tuple[torch.Tensor, torch.Tensor]:
+    # Regression case for the signed/unsigned z-buffer bug: face 1 sits at
+    # z = -0.5 (in front, smaller depth) and face 2 at z = +0.2 (behind).
+    # The packed token z_quantize * MAXINT + (idx + 1) is NEGATIVE for face 1.
+    # Upstream GPU kernels compared tokens with an unsigned 64-bit atomicMin,
+    # which orders negative tokens as huge values and therefore let the
+    # *farther* face 2 win. The CPU path uses signed std::min and always
+    # picks face 1 here. Any divergence between CPU and GPU shows up as
+    # face-index mismatches across the shared interior.
+    vertices = torch.tensor(
+        [
+            [-0.85, -0.85, -0.50, 1.0],
+            [0.85, -0.85, -0.50, 1.0],
+            [0.00, 0.85, -0.50, 1.0],
+            [-0.85, -0.85, 0.20, 1.0],
+            [0.85, -0.85, 0.20, 1.0],
+            [0.00, 0.85, 0.20, 1.0],
+        ],
+        dtype=torch.float32,
+    )
+    faces = torch.tensor([[0, 1, 2], [3, 4, 5]], dtype=torch.int32)
+    return vertices, faces
+
+
 CASES = {
     "simple_triangle": (_simple_triangle, (73, 61)),
     "dense_grid": (_dense_grid, (128, 96)),
     "overlapping_zbuffer": (_overlapping_triangles, (79, 79)),
+    "negative_depth_overlap": (_negative_depth_overlap, (79, 79)),
 }
 
 
@@ -124,6 +149,21 @@ def test_cpu_reference_invariants(case_name: str) -> None:
         assert float(depth[resolution[0] // 2, resolution[1] // 2]) == pytest.approx(
             -0.4, abs=2e-5
         )
+
+    if case_name == "negative_depth_overlap":
+        # The nearer face (index 1, z = -0.5) must win the entire shared
+        # interior. A signed-vs-unsigned z-buffer comparison bug makes the
+        # farther face (index 2, z = +0.2) win instead.
+        center = int(findices[resolution[0] // 2, resolution[1] // 2])
+        assert center == 1
+        assert float(depth[resolution[0] // 2, resolution[1] // 2]) == pytest.approx(
+            -0.5, abs=2e-5
+        )
+        # The [10:-10] margin band still contains pixels outside the
+        # triangle, so require every visible pixel in it to belong to face 1.
+        interior = findices[10:-10, 10:-10]
+        assert torch.all(interior[interior > 0] == 1)
+        assert (interior > 0).any()
 
 
 def test_degenerate_and_offscreen_faces_are_invisible() -> None:
