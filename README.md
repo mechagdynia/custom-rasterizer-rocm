@@ -149,10 +149,16 @@ The z-buffer token comparison uses a **signed** 64-bit `atomicMin` on the GPU
 packed `(depth, face-id)` tokens as `unsigned long long`, which inverts the
 ordering for negative quantized depths: the CPU path uses signed `std::min`,
 so any mesh with negative depth (e.g. sinusoidal surfaces around z = 0) made
-the GPU pick the *farther* face on roughly half of covered pixels. The fix
-keeps GPU and CPU z-buffer winners bit-identical; the regression case
-`negative_depth_overlap` in `tests/test_rasterizer.py` covers it on both CPU
-and HIP.
+the GPU pick the *farther* face on roughly half of covered pixels. The HIP
+path implements the signed atomic as a race-free compare-and-swap loop built
+on `atomicCAS(unsigned long long*, unsigned long long, unsigned long long)`
+(the standard pattern from the HIP C++ language extensions docs; the
+signature is defined in `/opt/rocm/include/hip/amd_detail/amd_hip_atomic.h`),
+with the comparison done entirely in signed space; the CUDA path uses the
+native signed `atomicMin(long long*, long long)` overload from the CUDA C++
+Programming Guide. The fix keeps GPU and CPU z-buffer winners bit-identical;
+the regression case `negative_depth_overlap` in `tests/test_rasterizer.py`
+covers it on both CPU and HIP.
 
 ## License
 

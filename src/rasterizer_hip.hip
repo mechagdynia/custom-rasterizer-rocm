@@ -18,22 +18,36 @@ inline void check_hip(hipError_t status, const char* operation) {
 // compare as huge unsigned values). The benchmark mesh produces negative
 // depths, so unsigned min picked wrong winner faces on ~50% of covered pixels.
 //
-// HIP's amd_hip_atomic.h only overloads atomicMin/atomicExch for unsigned
-// 64-bit types, so the signed 64-bit atomic is expressed with the documented
-// bit-pattern identity:
-//   signed_min(a, b)   == unsigned_min(a, b ^ INT64_MIN) ^ INT64_MIN
-//   signed_exch(a, b)  == unsigned_exch(a, b)
-// (the exchange does not compare values, so no bias is needed there).
-__device__ inline void atomic_min_int64(RasterizerInt64* address, RasterizerInt64 value) {
-    static_assert(sizeof(RasterizerInt64) == sizeof(unsigned long long), "64-bit z-buffer required");
-    constexpr unsigned long long kSignBit = 0x8000000000000000ULL;
-    unsigned long long* raw = reinterpret_cast<unsigned long long*>(address);
-    unsigned long long biased = static_cast<unsigned long long>(value) ^ kSignBit;
-    unsigned long long old = atomicMin(raw, biased);
-    // Restore the original bit pattern so readers see the signed value.
-    atomicExch(raw, old ^ kSignBit);
+// Implemented as a standard, race-free compare-and-swap loop on the raw
+// 64-bit pattern. The compare-and-swap primitive verified in the local ROCm
+// header /opt/rocm/include/hip/amd_detail/amd_hip_atomic.h (line 172):
+//   __device__ inline unsigned long long atomicCAS(unsigned long long* address,
+//                                                   unsigned long long compare,
+//                                                   unsigned long long val);
+// Per the HIP C++ language extensions documentation, atomicCAS(TYPE* address,
+// TYPE compare, TYPE val) supports unsigned long long and returns the
+// original value at the address; the documented pattern for building custom
+// atomics is a CAS loop: read, decide, attempt swap, retry while the value
+// changed underneath. The signed comparison below never leaves signed space,
+// and every store happens inside atomicCAS, so no bias or restore step (and
+// therefore no race window) is needed.
+__device__ inline RasterizerInt64 atomic_min_int64(RasterizerInt64* address, RasterizerInt64 val) {
+    unsigned long long* addr_ull = reinterpret_cast<unsigned long long*>(address);
+    unsigned long long old_ull = *addr_ull;
+    unsigned long long assumed;
+    do {
+        assumed = old_ull;
+        RasterizerInt64 assumed_signed = static_cast<RasterizerInt64>(assumed);
+        if (assumed_signed <= val) {
+            return assumed_signed;
+        }
+        old_ull = atomicCAS(addr_ull, assumed, static_cast<unsigned long long>(val));
+    } while (assumed != old_ull);
+    return static_cast<RasterizerInt64>(old_ull);
 }
 
+// Exchange does not compare values, so the signed 64-bit bit pattern can be
+// written directly; the same header documents atomicExch for 64-bit types.
 __device__ inline void atomic_exchange_int64(RasterizerInt64* address, RasterizerInt64 value) {
     static_assert(sizeof(RasterizerInt64) == sizeof(unsigned long long), "64-bit z-buffer required");
     atomicExch(reinterpret_cast<unsigned long long*>(address), static_cast<unsigned long long>(value));
