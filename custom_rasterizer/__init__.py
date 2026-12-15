@@ -27,6 +27,14 @@ from .hierarchy import BuildHierarchy, BuildHierarchyWithColor
 from .io_obj import LoadObj, LoadObjWithTexture
 from .render import rasterize, interpolate
 '''
+# Import torch BEFORE anything that loads the native custom_rasterizer_kernel
+# extension. On ROCm, importing torch first lets PyTorch (and, in modular
+# TheRock SDK builds, its rocm_sdk library preloading) set up the ROCm
+# runtime libraries before the extension's DT_NEEDED dependencies
+# (libamdhip64.so.*, transitive deps like librocm-openblas.so.0) are
+# resolved by the dynamic loader.
+import torch  # noqa: F401
+
 from .io_glb import *
 from .io_obj import *
 from .render import *

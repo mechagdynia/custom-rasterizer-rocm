@@ -92,25 +92,43 @@ def _rocm_devel_lib_dirs() -> list[str]:
 
 
 def _rocm_runtime_rpath_flags() -> list[str]:
-    """Embed a portable RPATH so the built .so finds libamdhip64 at runtime.
+    """Embed a portable RPATH so the built .so finds ROCm libs at runtime.
 
-    The modular TheRock SDK wheels place libamdhip64.so.7 in
-    site-packages/_rocm_sdk_core/lib (plus _rocm_sdk_libraries/lib and
-    _rocm_sdk_devel/lib), which are *siblings* of the installed
-    custom_rasterizer_kernel*.so. Linking against those dirs only fixes
-    link time; without an RPATH, ld.so cannot resolve the dependency at
-    import time (PyTorch loads its libraries with RTLD_LOCAL and the
-    modular SDK dirs are not on the default loader path).
+    The modular TheRock SDK wheels scatter ROCm runtime libraries across
+    nested directories that are *siblings* of the installed
+    custom_rasterizer_kernel*.so:
+
+      site-packages/_rocm_sdk_core/lib                    (libamdhip64.so.7)
+      site-packages/_rocm_sdk_core/lib/host-math/lib      (librocm-openblas.so.0)
+      site-packages/_rocm_sdk_core/lib/rocm_sysdeps/lib
+      site-packages/_rocm_sdk_libraries/lib
+      site-packages/_rocm_sdk_devel/lib
+      site-packages/torch/lib
+
+    Linking against those dirs only fixes link time; without an RPATH,
+    ld.so cannot resolve the dependencies at import time (PyTorch loads
+    its libraries with RTLD_LOCAL and the modular SDK dirs are not on
+    the default loader path).
+
+    --disable-new-dtags is deliberate: it emits the legacy DT_RPATH,
+    which per ld.so(8) "is applied to searches for all children in the
+    dependency tree", whereas DT_RUNPATH "are searched only to find
+    those objects required by DT_NEEDED (direct dependencies) entries
+    and do not apply to those objects' children". librocm-openblas.so.0
+    is a *transitive* dependency (pulled in below libtorch/libamdhip64,
+    not a direct DT_NEEDED of the extension), so only transitive DT_RPATH
+    resolves it without LD_LIBRARY_PATH.
 
     $ORIGIN-relative entries keep the wheel relocatable inside any
     environment; absolute SDK dirs detected at build time and the classic
-    /opt/rocm lib dirs are appended as fallbacks. --enable-new-dtags emits
-    DT_RUNPATH (preferred by modern ld.so); $ORIGIN is passed through a
-    Python string so no shell/ninja expansion can blank it out.
+    /opt/rocm lib dirs are appended as fallbacks. $ORIGIN is passed
+    through a Python string so no shell/ninja expansion can blank it out.
     """
-    flags = ["-Wl,--enable-new-dtags"]
+    flags = ["-Wl,--disable-new-dtags"]
     origin_entries = [
         "$ORIGIN/_rocm_sdk_core/lib",
+        "$ORIGIN/_rocm_sdk_core/lib/host-math/lib",
+        "$ORIGIN/_rocm_sdk_core/lib/rocm_sysdeps/lib",
         "$ORIGIN/_rocm_sdk_libraries/lib",
         "$ORIGIN/_rocm_sdk_devel/lib",
         "$ORIGIN/torch/lib",
