@@ -255,6 +255,23 @@ def _rocm_runtime_rpath_flags() -> list[str]:
 is_win32 = sys.platform == "win32"
 
 
+def _safe_cuda_library_paths(library_paths) -> list[str]:
+    """Return torch's CUDA/HIP library paths, or [] on CPU-only runners.
+
+    ``torch.utils.cpp_extension.library_paths(device_type="cuda")`` raises
+    ``OSError: CUDA_HOME environment variable is not set`` when no CUDA
+    toolkit (and no ROCm toolchain) is discoverable -- which happens on
+    CPU-only CI runners with a CPU-only torch build. The HIP/CUDA link
+    directories are an additive convenience (the wheel's runtime resolution
+    goes through RPATH / os.add_dll_directory), so an unavailable toolkit
+    degrades to an empty list instead of aborting the build configuration.
+    """
+    try:
+        return list(library_paths(device_type="cuda"))
+    except (OSError, ValueError):
+        return []
+
+
 def _build_extension():
     """Define the extension and invoke setup(); runs only for real builds.
 
@@ -290,7 +307,7 @@ def _build_extension():
             cuda_dirs = _windows_cuda_dirs()
             library_dirs = [str(path) for path in (*hip_dirs.values(), *cuda_dirs.values())]
             extension_kwargs = {
-                "library_dirs": [*library_dirs, *library_paths(device_type="cuda")],
+                "library_dirs": [*library_dirs, *_safe_cuda_library_paths(library_paths)],
                 "libraries": ["amdhip64", "c10_hip", "torch_hip"],
             }
             backend_include_dirs = [
@@ -304,7 +321,7 @@ def _build_extension():
             extension_factory = CppExtension
             rocm_lib_dirs = _rocm_devel_lib_dirs()
             extension_kwargs = {
-                "library_dirs": [*rocm_lib_dirs, *library_paths(device_type="cuda")],
+                "library_dirs": [*rocm_lib_dirs, *_safe_cuda_library_paths(library_paths)],
                 "libraries": ["amdhip64", "c10_hip", "torch_hip"],
                 # Runtime RPATH so the wheel resolves libamdhip64.so.* from
                 # the modular TheRock SDK dirs (or /opt/rocm) without

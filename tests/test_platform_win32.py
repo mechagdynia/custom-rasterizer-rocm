@@ -134,6 +134,52 @@ class TestWindowsHipSdkDirs:
         assert setup_mod._windows_hip_sdk_dirs() == {}
 
 
+class TestSafeCudaLibraryPaths:
+    """library_paths() must not explode on CPU-only runners.
+
+    torch.utils.cpp_extension.library_paths(device_type="cuda") raises
+    OSError("CUDA_HOME environment variable is not set") when no CUDA
+    toolkit and no ROCm toolchain is discoverable; the build must tolerate
+    that (the HIP/CUDA link dirs are additive).
+    """
+
+    def test_oserror_from_missing_cuda_home_degrades_to_empty_list(self):
+        def exploding_library_paths(device_type=None):
+            raise OSError("CUDA_HOME environment variable is not set")
+
+        assert setup_mod._safe_cuda_library_paths(exploding_library_paths) == []
+
+    def test_valueerror_degrades_to_empty_list(self):
+        def exploding_library_paths(device_type=None):
+            raise ValueError("no CUDA")
+
+        assert setup_mod._safe_cuda_library_paths(exploding_library_paths) == []
+
+    def test_successful_lookup_is_passed_through(self):
+        def working_library_paths(device_type=None):
+            assert device_type == "cuda"
+            return ["/opt/rocm/lib", "/usr/local/cuda/lib64"]
+
+        assert setup_mod._safe_cuda_library_paths(working_library_paths) == [
+            "/opt/rocm/lib",
+            "/usr/local/cuda/lib64",
+        ]
+
+    def test_no_rocm_no_cuda_environment_still_returns_empty_list(self, monkeypatch):
+        # Simulate a CPU-only runner: no CUDA_HOME/CUDA_PATH/nvcc and no
+        # HIP_PATH; library_paths raises exactly as torch does there.
+        for env_var in ("CUDA_HOME", "CUDA_PATH", "HIP_PATH", "ROCM_PATH", "ROCM_HOME"):
+            monkeypatch.delenv(env_var, raising=False)
+        monkeypatch.setenv("PATH", "")
+
+        def cpu_only_library_paths(device_type=None):
+            if not os.environ.get("CUDA_HOME"):
+                raise OSError("CUDA_HOME environment variable is not set")
+            return []
+
+        assert setup_mod._safe_cuda_library_paths(cpu_only_library_paths) == []
+
+
 class TestWindowsCudaDirs:
     def test_cuda_path_maps_lib_x64_to_lib(self, monkeypatch, tmp_path):
         cuda_root = tmp_path / "cuda"
