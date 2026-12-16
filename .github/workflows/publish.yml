@@ -1,13 +1,27 @@
 name: Publish to PyPI
 
+# Build jobs run on release:published (real releases) and on manual
+# workflow_dispatch runs (test builds before tagging a new version). The
+# publish job itself only ever runs for release:published.
 on:
   release:
     types: [published]
+  workflow_dispatch:
 
 jobs:
+  # NOTE on Windows (win_amd64): no CI job is defined because the ROCm
+  # PyTorch wheels (torch+rocm6.4) are Linux-only and windows-latest
+  # runners have no HIP SDK, so a native extension build cannot run there.
+  # setup.py already supports win32 source builds when a HIP SDK is present
+  # (HIP_PATH / ROCM_PATH are detected by _windows_hip_sdk_dirs()); Windows
+  # users should install from sdist on a machine with the HIP SDK installed:
+  #   pip install --no-binary custom-rasterizer-rocm --no-build-isolation custom-rasterizer-rocm
   build-linux:
-    name: Build Linux wheel (ROCm)
+    name: Build Linux wheel (ROCm, manylinux)
     runs-on: ubuntu-latest
+    env:
+      # Portable wheel targets; override per release if needed.
+      PYTORCH_ROCM_ARCH: "gfx1030;gfx1100;gfx1101;gfx1102;gfx1200;gfx1201"
     steps:
       - uses: actions/checkout@v4
 
@@ -15,34 +29,90 @@ jobs:
         with:
           python-version: "3.12"
 
+      # hipcc + HIP headers from the ROCm 6.4 apt repo, matching the
+      # torch==2.9.1+rocm6.4 wheel used below. setup.py detects hipcc on
+      # PATH and compiles the .hip sources into custom_rasterizer_kernel/_C
+      # instead of skipping the native extension.
+      - name: Install ROCm HIP compiler (hip-dev)
+        run: |
+          wget -q -O - https://repo.radeon.com/rocm/apt/debian/rocm.gpg.key \
+            | sudo gpg --dearmor -o /etc/apt/keyrings/rocm.gpg
+          echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/rocm.gpg] https://repo.radeon.com/rocm/apt/6.4.4 noble main" \
+            | sudo tee /etc/apt/sources.list.d/rocm.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends hip-dev
+          hipcc --version
+
       # setup.py imports torch at build time and reads HIP link flags from
       # the installed torch, so build isolation must stay off (same
       # requirement as scripts/build_wheel.sh and the Dockerfile). The
-      # torch==2.9.1+rocm6.4 wheels are Linux-only (cp310-cp314 manylinux);
-      # windows-latest has no ROCm PyTorch at all, so the wheel is built
-      # here only.
+      # torch==2.9.1+rocm6.4 wheels are Linux-only (cp310-cp314 manylinux).
       - name: Install ROCm PyTorch and build requirements
         run: |
           python -m pip install --upgrade pip "setuptools>=77" wheel
           python -m pip install "torch==2.9.1+rocm6.4" \
             --index-url https://download.pytorch.org/whl/rocm6.4
-          python -m pip install build
+          python -m pip install build auditwheel
 
       # The sdist is built with build isolation (metadata-only, torch is not
-      # needed for it); the wheel must see the installed torch.
+      # needed for it); the wheel must see the installed torch and hipcc.
       - name: Build sdist and wheel
         run: |
           python -m build --sdist
           python -m pip wheel --no-build-isolation --no-deps . -w dist/
 
+      # Repair the wheel into manylinux compliance. The linked PyTorch/ROCm
+      # shared libraries (libtorch*, libc10*, libamdhip64*, libhsa-runtime64*,
+      # librocm-*) are provided by the user's ROCm PyTorch install at runtime
+      # (resolved via the $ORIGIN-relative RPATH and the modular SDK preload
+      # in custom_rasterizer_kernel/__init__.py), so they are excluded from
+      # the wheel to keep it small and PyPI-compliant.
+      - name: auditwheel repair (exclude torch/ROCm libs)
+        run: |
+          python -m auditwheel repair dist/*.whl -w dist-repaired/ \
+            --exclude libtorch_hip.so --exclude libtorch_cpu.so \
+            --exclude libtorch_cuda.so --exclude libtorch.so \
+            --exclude libc10_hip.so --exclude libc10.so \
+            --exclude libamdhip64.so --exclude libamdhip64.so.6 \
+            --exclude libhsa-runtime64.so --exclude libhsa-runtime64.so.1 \
+            --exclude librocm-openblas.so.0 --exclude librocblas.so \
+            --exclude librocsparse.so --exclude librocfft.so \
+            --exclude libhipblas.so --exclude libhipsparse.so \
+            --exclude libhipfft.so --exclude libhiprand.so \
+            --exclude libcudart.so --exclude libcudart.so.13
+          ls -la dist-repaired/
+
+      # Fail fast if the wheel is not a real platform binary wheel with the
+      # compiled extension inside.
+      - name: Verify platform-specific wheel with _C binary
+        run: |
+          WHEEL=$(ls dist-repaired/*.whl)
+          case "$WHEEL" in
+            *py3-none-any*)
+              echo "::error::wheel is platform-independent (py3-none-any); the native extension was not compiled"
+              exit 1
+              ;;
+            *manylinux*x86_64*) ;;
+            *)
+              echo "::error::unexpected wheel platform tag: $WHEEL"
+              exit 1
+              ;;
+          esac
+          python -m zipfile -l "$WHEEL" | grep -E 'custom_rasterizer_kernel/_C.*\.so$' \
+            || { echo "::error::no _C*.so inside $WHEEL"; exit 1; }
+          echo "OK: $WHEEL"
+
       - name: Upload dist artifacts
         uses: actions/upload-artifact@v4
         with:
           name: dist-linux
-          path: dist/
+          path: |
+            dist/
+            dist-repaired/
 
   publish:
     name: Publish release
+    if: github.event_name == 'release'
     needs: [build-linux]
     runs-on: ubuntu-latest
     environment: pypi
