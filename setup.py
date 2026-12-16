@@ -304,9 +304,24 @@ def _build_extension():
     """Define the extension and invoke setup(); runs only for real builds.
 
     Torch is imported lazily (see ``_require_torch``) so the platform helper
-    functions above stay unit-testable without a PyTorch installation.
+    functions above stay unit-testable without a PyTorch installation. When
+    torch is absent entirely -- e.g. the sdist step of ``python -m build``
+    runs in an isolated environment where no torch can be declared as a
+    build requirement -- the build degrades to metadata-only instead of
+    aborting; wheel builds for distribution always run with the ROCm/CUDA
+    torch installed (``--no-build-isolation``).
     """
-    torch, BuildExtension, CppExtension, CUDAExtension, library_paths = _require_torch()
+    try:
+        torch, BuildExtension, CppExtension, CUDAExtension, library_paths = _require_torch()
+    except RuntimeError:
+        print(
+            "PyTorch is not installed in this build environment; skipping "
+            "the native extension and generating package metadata only. "
+            "Install the ROCm PyTorch wheel and rebuild with "
+            "--no-build-isolation for the native extension."
+        )
+        setup()
+        return
 
     is_rocm = torch.version.hip is not None
     is_cuda = torch.version.cuda is not None
