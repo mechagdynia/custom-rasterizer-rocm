@@ -15,18 +15,25 @@ jobs:
         with:
           python-version: "3.12"
 
+      # setup.py imports torch at build time and reads HIP link flags from
+      # the installed torch, so build isolation must stay off (same
+      # requirement as scripts/build_wheel.sh and the Dockerfile). The
+      # torch==2.9.1+rocm6.4 wheels are Linux-only (cp310-cp314 manylinux);
+      # windows-latest has no ROCm PyTorch at all, so the wheel is built
+      # here only.
       - name: Install ROCm PyTorch and build requirements
         run: |
-          python -m pip install --upgrade pip
+          python -m pip install --upgrade pip "setuptools>=77" wheel
           python -m pip install "torch==2.9.1+rocm6.4" \
             --index-url https://download.pytorch.org/whl/rocm6.4
           python -m pip install build
 
-      # setup.py imports torch at build time and needs the installed torch
-      # for the HIP link flags, so build isolation must stay off (same
-      # requirement as scripts/build_wheel.sh and the Dockerfile).
-      - name: Build wheel and sdist
-        run: python -m build --no-isolation
+      # The sdist is built with build isolation (metadata-only, torch is not
+      # needed for it); the wheel must see the installed torch.
+      - name: Build sdist and wheel
+        run: |
+          python -m build --sdist
+          python -m pip wheel --no-build-isolation --no-deps . -w dist/
 
       - name: Upload dist artifacts
         uses: actions/upload-artifact@v4
@@ -34,37 +41,9 @@ jobs:
           name: dist-linux
           path: dist/
 
-  build-windows:
-    name: Build Windows wheel
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Install ROCm PyTorch and build requirements
-        run: |
-          python -m pip install --upgrade pip
-          python -m pip install "torch==2.9.1+rocm6.4" --index-url https://download.pytorch.org/whl/rocm6.4
-          python -m pip install build
-
-      # See build-linux: setup.py needs the installed torch, so no build
-      # isolation. (The Windows HIP SDK is not on windows-latest runners;
-      # setup.py degrades to a metadata-only wheel there.)
-      - name: Build wheel and sdist
-        run: python -m build --no-isolation
-
-      - name: Upload dist artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: dist-windows
-          path: dist/
-
   publish:
     name: Publish release
-    needs: [build-linux, build-windows]
+    needs: [build-linux]
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
