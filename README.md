@@ -194,10 +194,19 @@ benchmark container and re-runs the full pytest + benchmark suite on the GPU.
 ## PyPI publishing
 
 Releases are published to PyPI through Trusted Publishing (OIDC): publishing
-`.github/workflows/publish.yml` runs on `release: published`, builds the
-wheel/sdist against a ROCm PyTorch wheel, and uploads with
+`.github/workflows/publish.yml` runs on `release: published`, builds wheels
+and the sdist on both `ubuntu-latest` (Linux ROCm) and `windows-latest`
+against a ROCm PyTorch wheel, and uploads everything with
 `pypa/gh-action-pypi-publish@release/v1` inside the `pypi` environment
 (`permissions: id-token: write`). No API token is stored anywhere.
+
+Windows wheel building is wired into CI, but full on-hardware GPU parity is
+verified on Linux ROCm (`gfx1201`); Windows GPU testing is experimental.
+On Windows the extension loads its HIP/CUDA DLLs through
+`os.add_dll_directory` registration in the package `__init__` (no
+`RTLD_GLOBAL`/RPATH machinery); the build uses `/O2 /fp:precise` on the host
+side with FMA contraction disabled on the device compiler to keep the
+edge-function rounding identical across platforms.
 
 The pending publisher configuration on pypi.org (one-time, requires repo
 admin access to complete):

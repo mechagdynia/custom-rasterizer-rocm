@@ -20,6 +20,9 @@ jobs:
       HIP_VISIBLE_DEVICES: ""
       ROCR_VISIBLE_DEVICES: ""
       CUDA_VISIBLE_DEVICES: ""
+      # ubuntu-latest runners have no hipcc/nvcc; skip the native extension
+      # so pip install does not fall back to plain c++ on .hip sources.
+      CUSTOM_RASTERIZER_SKIP_NATIVE: "1"
     steps:
       - uses: actions/checkout@v4
 
@@ -42,9 +45,13 @@ jobs:
         run: python -m pip install --no-build-isolation --no-deps .
 
       - name: Import check
-        run: python -c "import custom_rasterizer_kernel, custom_rasterizer; print(custom_rasterizer_kernel.__extension_file__)"
+        run: |
+          python -c "import custom_rasterizer_kernel, custom_rasterizer; print(custom_rasterizer_kernel.__extension_file__)"
+          # With the native extension skipped there is no _C*.so to inspect.
+          python -c "import custom_rasterizer_kernel as k; assert k.__extension_file__ is None, 'unexpected: native extension was built on a CPU-only runner'"
 
       - name: RPATH check ($ORIGIN-relative)
+        if: env.CUSTOM_RASTERIZER_SKIP_NATIVE != '1'
         run: |
           SO=$(python -c "import custom_rasterizer_kernel as k; print(k.__extension_file__)")
           readelf -d "$SO" | grep -E 'RPATH|RUNPATH'
