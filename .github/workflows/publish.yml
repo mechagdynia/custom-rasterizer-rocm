@@ -44,13 +44,18 @@ jobs:
           echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/rocm.gpg] https://repo.radeon.com/rocm/apt/6.4.4 noble main" \
             | sudo tee /etc/apt/sources.list.d/rocm.list
           sudo apt-get update
-          # rocthrust-dev is required on top of hip-dev: torch's
-          # headeronly/util/complex.h includes <thrust/complex.h>, which
-          # hip-dev does not pull in (verified via the 6.4.4 package pool).
-          sudo apt-get install -y --no-install-recommends hip-dev rocthrust-dev
+          # Headers beyond hip-dev are required: torch's
+          # headeronly/util/complex.h includes <thrust/complex.h> (rocthrust-dev)
+          # and ATen/hip/HIPContextLight.h includes <hipsparse/hipsparse.h>
+          # (hipsparse-dev); neither is pulled in by hip-dev (verified via the
+          # 6.4.4 package pool).
+          sudo apt-get install -y --no-install-recommends \
+            hip-dev rocthrust-dev hipsparse-dev
           hipcc --version
           test -f /opt/rocm/include/thrust/complex.h \
             || { echo "::error::thrust/complex.h missing from ROCm install"; exit 1; }
+          test -f /opt/rocm/include/hipsparse/hipsparse.h \
+            || { echo "::error::hipsparse/hipsparse.h missing from ROCm install"; exit 1; }
 
       # setup.py imports torch at build time and reads HIP link flags from
       # the installed torch, so build isolation must stay off (same
