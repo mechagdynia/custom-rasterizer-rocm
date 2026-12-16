@@ -144,14 +144,29 @@ def _initialise_rocm_runtime() -> None:
 
 _initialise_rocm_runtime()
 
-# Import the compiled extension only after the ROCm runtime is ready.
-from . import _C  # noqa: E402
+try:
+    # Import the compiled extension only after the ROCm runtime is ready.
+    from . import _C  # noqa: E402
+except ImportError as _exc:
+    # The native extension was skipped at build time (no hipcc/nvcc on the
+    # machine, or CUSTOM_RASTERIZER_SKIP_NATIVE=1). The package still
+    # installs so CPU-side imports and packaging metadata work; anything
+    # that actually rasterizes raises instead.
+    import warnings
 
-# Re-export the full public API of the extension so this package is a
-# drop-in replacement for the old flat custom_rasterizer_kernel module.
-for _name in dir(_C):
-    if not _name.startswith("_"):
-        globals()[_name] = getattr(_C, _name)
+    warnings.warn(
+        "custom_rasterizer_kernel: native extension _C is not available "
+        f"({ _exc }); the package was built without the HIP/CUDA kernels.",
+        RuntimeWarning,
+        stacklevel=1,
+    )
+    __extension_file__ = None
+else:
+    # Re-export the full public API of the extension so this package is a
+    # drop-in replacement for the old flat custom_rasterizer_kernel module.
+    for _name in dir(_C):
+        if not _name.startswith("_"):
+            globals()[_name] = getattr(_C, _name)
 
-__extension_file__ = _C.__file__
-del _name
+    __extension_file__ = _C.__file__
+    del _name

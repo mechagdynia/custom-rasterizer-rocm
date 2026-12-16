@@ -203,6 +203,65 @@ class TestWindowsCudaDirs:
 
 
 # ---------------------------------------------------------------------------
+# setup.py: native-extension skip logic (CPU-only CI runners)
+# ---------------------------------------------------------------------------
+
+
+class TestSkipNative:
+    def test_env_var_accepted_values(self, monkeypatch):
+        for value in ("1", "true", "YES", " Yes "):
+            monkeypatch.setenv("CUSTOM_RASTERIZER_SKIP_NATIVE", value)
+            assert setup_mod._skip_native_requested() is True
+
+    def test_env_var_unset_or_other_values_do_not_skip(self, monkeypatch):
+        monkeypatch.delenv("CUSTOM_RASTERIZER_SKIP_NATIVE", raising=False)
+        assert setup_mod._skip_native_requested() is False
+        for value in ("0", "false", "no", ""):
+            monkeypatch.setenv("CUSTOM_RASTERIZER_SKIP_NATIVE", value)
+            assert setup_mod._skip_native_requested() is False
+
+
+class TestDeviceCompilerAvailable:
+    def test_linux_rocm_requires_hipcc_on_path(self, monkeypatch):
+        monkeypatch.setattr(sys, "platform", "linux")
+        monkeypatch.setattr(setup_mod.shutil, "which", lambda name: None)
+        assert setup_mod._device_compiler_available(is_rocm=True) is False
+        monkeypatch.setattr(
+            setup_mod.shutil, "which", lambda name: "/opt/rocm/bin/hipcc"
+        )
+        assert setup_mod._device_compiler_available(is_rocm=True) is True
+
+    def test_linux_cuda_requires_nvcc_on_path(self, monkeypatch):
+        monkeypatch.setattr(sys, "platform", "linux")
+        monkeypatch.setattr(setup_mod.shutil, "which", lambda name: None)
+        assert setup_mod._device_compiler_available(is_rocm=False) is False
+        monkeypatch.setattr(
+            setup_mod.shutil, "which", lambda name: "/usr/local/cuda/bin/nvcc"
+        )
+        assert setup_mod._device_compiler_available(is_rocm=False) is True
+
+    def test_win32_rocm_accepts_sdk_dirs_without_hipcc(self, monkeypatch, tmp_path):
+        # setup.py's is_win32 is evaluated at import time; patch it so the
+        # helper takes the win32 branch on a Linux test host.
+        hip_root = tmp_path / "hip-sdk"
+        (hip_root / "bin").mkdir(parents=True)
+        monkeypatch.setattr(setup_mod, "is_win32", True)
+        monkeypatch.setattr(setup_mod.shutil, "which", lambda name: None)
+        monkeypatch.delenv("ROCM_PATH", raising=False)
+        monkeypatch.delenv("ROCM_HOME", raising=False)
+        monkeypatch.setenv("HIP_PATH", str(hip_root))
+        assert setup_mod._device_compiler_available(is_rocm=True) is True
+
+    def test_win32_without_any_sdk_returns_false(self, monkeypatch):
+        monkeypatch.setattr(setup_mod, "is_win32", True)
+        monkeypatch.setattr(setup_mod.shutil, "which", lambda name: None)
+        for env_var in ("HIP_PATH", "ROCM_PATH", "ROCM_HOME", "CUDA_PATH", "CUDA_HOME"):
+            monkeypatch.delenv(env_var, raising=False)
+        assert setup_mod._device_compiler_available(is_rocm=True) is False
+        assert setup_mod._device_compiler_available(is_rocm=False) is False
+
+
+# ---------------------------------------------------------------------------
 # package __init__: Windows DLL registration and platform separation
 # ---------------------------------------------------------------------------
 

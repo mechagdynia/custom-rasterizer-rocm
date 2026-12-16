@@ -5,6 +5,11 @@ import math
 import pytest
 import torch
 
+# The CPU reference tests exercise the compiled rasterizer kernel. On a
+# CPU-only build host (no hipcc/nvcc, or CUSTOM_RASTERIZER_SKIP_NATIVE=1)
+# the package installs without the _C extension; skip this module instead
+# of erroring at collection time (a module-level collect_ignore is honoured
+# before the module is imported, so tests/conftest.py declares it).
 import custom_rasterizer
 import custom_rasterizer_kernel
 

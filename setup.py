@@ -272,6 +272,34 @@ def _safe_cuda_library_paths(library_paths) -> list[str]:
         return []
 
 
+def _skip_native_requested() -> bool:
+    """True when CUSTOM_RASTERIZER_SKIP_NATIVE=1/true/yes was set."""
+    return os.environ.get("CUSTOM_RASTERIZER_SKIP_NATIVE", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+    }
+
+
+def _device_compiler_available(is_rocm: bool) -> bool:
+    """True when a compiler capable of building .hip/.cu sources exists.
+
+    On win32 the HIP SDK / CUDA toolkit provide hipcc / nvcc next to their
+    include/lib directories; on Linux they must be on PATH. Without one,
+    torch's cpp_extension would fall back to plain c++ on .hip sources and
+    fail, so the build is skipped instead (CPU-only CI runners).
+    """
+    if is_win32:
+        if is_rocm and (shutil.which("hipcc") or _windows_hip_sdk_dirs()):
+            return True
+        if not is_rocm and (shutil.which("nvcc") or _windows_cuda_dirs()):
+            return True
+        return False
+    if is_rocm:
+        return shutil.which("hipcc") is not None
+    return shutil.which("nvcc") is not None
+
+
 def _build_extension():
     """Define the extension and invoke setup(); runs only for real builds.
 
@@ -282,6 +310,25 @@ def _build_extension():
 
     is_rocm = torch.version.hip is not None
     is_cuda = torch.version.cuda is not None
+
+    if _skip_native_requested():
+        print(
+            "CUSTOM_RASTERIZER_SKIP_NATIVE is set; skipping the native "
+            "extension build (Python-only package metadata install)."
+        )
+        setup()
+        return
+
+    if (is_rocm or is_cuda) and not is_win32 and not _device_compiler_available(is_rocm):
+        missing = "hipcc" if is_rocm else "nvcc"
+        print(
+            f"No {missing} compiler found on PATH; skipping the native "
+            "extension build instead of invoking plain c++ on device "
+            "sources. Install the ROCm/CUDA toolkit, or set "
+            "CUSTOM_RASTERIZER_SKIP_NATIVE=1 to silence this."
+        )
+        setup()
+        return
 
     if is_rocm:
         rocm_arches = _detect_rocm_arches(torch)
@@ -349,10 +396,21 @@ def _build_extension():
                 backend_include_dirs = [entry for entry in backend_include_dirs if entry]
         print(f"Building CUDA compatibility extension (CUDA {torch.version.cuda})")
     else:
-        raise RuntimeError(
-            "custom-rasterizer-rocm needs a ROCm-enabled PyTorch build "
-            "(or CUDA PyTorch for the compatibility build)."
+        if is_win32:
+            raise RuntimeError(
+                "custom-rasterizer-rocm needs a ROCm-enabled PyTorch build "
+                "(or CUDA PyTorch for the compatibility build)."
+            )
+        # CPU-only CI runner with a CPU-only torch build: there are no device
+        # sources to compile and no device compiler to compile them with.
+        # Install the Python package metadata only (same code path as the
+        # explicit CUSTOM_RASTERIZER_SKIP_NATIVE opt-out).
+        print(
+            "PyTorch reports neither HIP nor CUDA; skipping the native "
+            "extension build and installing the Python-only package."
         )
+        setup()
+        return
 
     extension = extension_factory(
         # Built as custom_rasterizer_kernel._C inside the custom_rasterizer_kernel
