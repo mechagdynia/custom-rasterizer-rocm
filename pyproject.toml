@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "custom-rasterizer-rocm"
-version = "0.1.0"
+version = "0.1.1"
 description = "Drop-in native ROCm/HIP port of Hunyuan3D custom_rasterizer"
 readme = "README.md"
 requires-python = ">=3.10"
