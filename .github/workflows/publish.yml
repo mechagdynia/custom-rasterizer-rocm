@@ -95,8 +95,10 @@ jobs:
         run: |
           python -m build --sdist
           python -m build --wheel --no-isolation --outdir dist/
+          # The extension lands as _C.cpython-312-x86_64-linux-gnu.so, so the
+          # match must allow the ABI/platform suffix between _C and .so.
           python -m zipfile -l dist/custom_rasterizer_rocm-*.whl \
-            | grep -E 'custom_rasterizer_kernel/_C.*\.so$' \
+            | grep -E 'custom_rasterizer_kernel/_C[^/]*\.so$' \
             || { echo "::error::wheel built without the native _C extension"; exit 1; }
 
       # Repair the wheel into manylinux compliance. The linked PyTorch/ROCm
@@ -142,7 +144,7 @@ jobs:
               exit 1
               ;;
           esac
-          python -m zipfile -l "$WHEEL" | grep -E 'custom_rasterizer_kernel/_C.*\.so$' \
+          python -m zipfile -l "$WHEEL" | grep -E 'custom_rasterizer_kernel/_C[^/]*\.so$' \
             || { echo "::error::no _C*.so inside $WHEEL"; exit 1; }
           echo "OK: $WHEEL"
 
