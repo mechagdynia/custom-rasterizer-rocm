@@ -53,8 +53,9 @@ jobs:
           # hipblaslt-dev is 28 KB, rocsparse-dev 100 KB, hipblas-dev 100 KB),
           # so --no-install-recommends keeps the runner lean.
           sudo apt-get install -y --no-install-recommends \
-            hip-dev rocthrust-dev hipsparse-dev hipblas-dev hipblaslt-dev \
-            rocsparse-dev rocsolver-dev hipfft-dev hiprand-dev rocfft-dev
+            hip-dev rocthrust-dev hipsparse-dev hipsolver-dev hipblas-dev \
+            hipblaslt-dev rocsparse-dev rocsolver-dev hipfft-dev hiprand-dev \
+            rocfft-dev
           hipcc --version
           test -f /opt/rocm/include/thrust/complex.h \
             || { echo "::error::thrust/complex.h missing from ROCm install"; exit 1; }
@@ -64,6 +65,8 @@ jobs:
             || { echo "::error::hipblas/hipblas.h missing from ROCm install"; exit 1; }
           test -f /opt/rocm/include/hipblaslt/hipblaslt.h \
             || { echo "::error::hipblaslt/hipblaslt.h missing from ROCm install"; exit 1; }
+          test -f /opt/rocm/include/hipsolver/hipsolver.h \
+            || { echo "::error::hipsolver/hipsolver.h missing from ROCm install"; exit 1; }
           test -f /opt/rocm/include/rocsolver/rocsolver.h \
             || { echo "::error::rocsolver/rocsolver.h missing from ROCm install"; exit 1; }
           test -f /opt/rocm/include/hipfft/hipfft.h \
