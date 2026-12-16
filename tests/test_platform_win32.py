@@ -66,9 +66,12 @@ class TestWindowsHostFlags:
     def test_windows_host_flags_are_msvc_precise(self):
         assert setup_mod._windows_host_flags() == ["/O2", "/fp:precise"]
 
-    def test_windows_host_flags_preserve_fma_parity_flag_pair(self):
+    def test_windows_host_flags_preserve_fma_parity_flag_pair(self, monkeypatch):
         # /fp:precise pins host rounding; the device side must disable FMA
-        # contraction separately so both round identically.
+        # contraction separately so both round identically. Pin the platform
+        # to win32 so _device_no_fma_flags() takes the Windows branch
+        # (direct -ffp-contract=off, no hipcc probe) on Linux runners too.
+        monkeypatch.setattr(setup_mod.sys, "platform", "win32")
         host = setup_mod._windows_host_flags()
         device = setup_mod._device_no_fma_flags()
         assert "/fp:precise" in host
