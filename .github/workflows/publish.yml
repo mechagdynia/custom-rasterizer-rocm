@@ -106,12 +106,14 @@ jobs:
           python -m zipfile -l "$WHEEL_BUILT" | head -5
           ls -la dist/
 
-      # Repair the wheel into manylinux compliance. The linked PyTorch/ROCm
-      # shared libraries (libtorch*, libc10*, libamdhip64*, libhsa-runtime64*,
-      # librocm-*) are provided by the user's ROCm PyTorch install at runtime
-      # (resolved via the $ORIGIN-relative RPATH and the modular SDK preload
-      # in custom_rasterizer_kernel/__init__.py), so they are excluded from
-      # the wheel to keep it small and PyPI-compliant.
+      # Repair the wheel into manylinux compliance. All PyTorch/ROCm runtime
+      # shared libraries are provided by the user's ROCm PyTorch install at
+      # runtime (resolved via the $ORIGIN-relative RPATH and the modular SDK
+      # preload in custom_rasterizer_kernel/__init__.py), so they are excluded
+      # from the wheel to keep it small and PyPI-compliant. auditwheel matches
+      # --exclude against basenames with fnmatch globs, so versioned sonames
+      # and transitive deps (libMIOpen, libamd_comgr, libtorch_python, ...)
+      # are covered by the prefix globs below.
       - name: auditwheel repair (exclude torch/ROCm libs)
         run: |
           # Make torch's bundled libs visible to auditwheel's lddtree via
@@ -121,20 +123,23 @@ jobs:
           TORCH_LIB="$(python -c 'import os, torch; print(os.path.join(os.path.dirname(torch.__file__), "lib"))')"
           LD_LIBRARY_PATH="$TORCH_LIB${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
             python -m auditwheel repair dist/*.whl -w dist-repaired/ \
-            --exclude libtorch_hip.so --exclude libtorch_cpu.so \
-            --exclude libtorch_cuda.so --exclude libtorch.so \
-            --exclude libc10_hip.so --exclude libc10.so \
-            --exclude libamdhip64.so --exclude libamdhip64.so.6 \
-            --exclude libhsa-runtime64.so --exclude libhsa-runtime64.so.1 \
-            --exclude librocm-openblas.so.0 --exclude librocblas.so \
-            --exclude librocsparse.so --exclude librocfft.so \
-            --exclude libhipblas.so --exclude libhipsparse.so \
-            --exclude libhipfft.so --exclude libhiprand.so \
-            --exclude libcudart.so --exclude libcudart.so.13
+            --exclude 'libtorch*' --exclude 'libc10*' --exclude 'libshm*' \
+            --exclude 'libamdhip64*' --exclude 'libhsa-runtime64*' \
+            --exclude 'libamd_comgr*' --exclude 'libhiprtc*' \
+            --exclude 'librocm*' --exclude 'libroctracer*' \
+            --exclude 'libkineto*' --exclude 'libMIOpen*' \
+            --exclude 'librocblas*' --exclude 'libhipblas*' \
+            --exclude 'librocsparse*' --exclude 'libhipsparse*' \
+            --exclude 'librocsolver*' --exclude 'libhipsolver*' \
+            --exclude 'librocfft*' --exclude 'libhipfft*' \
+            --exclude 'librocrand*' --exclude 'libhiprand*' \
+            --exclude 'librccl*' --exclude 'libcudart*'
           ls -la dist-repaired/
 
       # Fail fast if the wheel is not a real platform binary wheel with the
-      # compiled extension inside.
+      # compiled extension inside, or if any produced wheel exceeds 50 MB
+      # (PyTorch/ROCm runtime libs must stay excluded; PyPI's limit is 100 MB
+      # per file and the wheel should be a few MB).
       - name: Verify platform-specific wheel with _C binary
         run: |
           WHEEL=$(ls dist-repaired/*.whl)
@@ -151,7 +156,15 @@ jobs:
           esac
           python -m zipfile -l "$WHEEL" | grep -F 'custom_rasterizer_kernel/_C' | grep -F '.so' \
             || { echo "::error::no _C*.so inside $WHEEL"; exit 1; }
-          echo "OK: $WHEEL"
+          MAX_SIZE=52428800
+          for whl in dist/*.whl dist-repaired/*.whl; do
+            size=$(stat -c %s "$whl")
+            if [ "$size" -gt "$MAX_SIZE" ]; then
+              echo "::error::$whl is $size bytes (> 50 MB); torch/ROCm runtime libs were vendored into the wheel"
+              exit 1
+            fi
+          done
+          echo "OK: $WHEEL ($(stat -c %s "$WHEEL") bytes)"
 
       - name: Upload dist artifacts
         uses: actions/upload-artifact@v4
