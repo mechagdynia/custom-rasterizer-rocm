@@ -183,12 +183,25 @@ jobs:
     permissions:
       id-token: write
     steps:
+      # merge-multiple places all artifact contents flat under path/, so the
+      # artifact subdirs (dist/, dist-repaired/) end up nested as dist/dist/
+      # and dist/dist-repaired/; publish the repaired wheels (plus the sdist
+      # from the un-repaired dir) explicitly.
       - name: Download dist artifacts
         uses: actions/download-artifact@v4
         with:
           pattern: dist-*
-          path: dist/
+          path: artifacts/
           merge-multiple: true
+
+      - name: Collect publishable distributions
+        run: |
+          mkdir -p publish-dist
+          cp artifacts/dist-repaired/*.whl publish-dist/
+          cp artifacts/dist/*.tar.gz publish-dist/
+          ls -la publish-dist/
 
       - name: Publish to PyPI (Trusted Publishing, OIDC)
         uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: publish-dist/
