@@ -95,13 +95,15 @@ jobs:
         run: |
           python -m build --sdist
           python -m build --wheel --no-isolation --outdir dist/
-          # The extension lands as _C.cpython-312-x86_64-linux-gnu.so; match
-          # the ABI/platform suffix between _C and .so (zipfile -l pads the
-          # name column, so anchor on the .so suffix).
-          python -m zipfile -l dist/custom_rasterizer_rocm-*.whl \
-            | grep -E 'custom_rasterizer_kernel/_C\S*\.so\s*$' \
+          # Fail fast if the wheel lacks the compiled extension. zipfile -l
+          # pads columns and ends lines with trailing spaces, so the check
+          # matches on the .so suffix without an end-of-line anchor.
+          WHEEL_BUILT=$(ls dist/custom_rasterizer_rocm-*-linux_x86_64.whl)
+          python -m zipfile -l "$WHEEL_BUILT" \
+            | grep -F 'custom_rasterizer_kernel/_C' \
+            | grep -F '.so' \
             || { echo "::error::wheel built without the native _C extension"; exit 1; }
-          python -m zipfile -l dist/custom_rasterizer_rocm-*.whl | head -5
+          python -m zipfile -l "$WHEEL_BUILT" | head -5
           ls -la dist/
 
       # Repair the wheel into manylinux compliance. The linked PyTorch/ROCm
@@ -147,7 +149,7 @@ jobs:
               exit 1
               ;;
           esac
-          python -m zipfile -l "$WHEEL" | grep -E 'custom_rasterizer_kernel/_C\S*\.so\s*$' \
+          python -m zipfile -l "$WHEEL" | grep -F 'custom_rasterizer_kernel/_C' | grep -F '.so' \
             || { echo "::error::no _C*.so inside $WHEEL"; exit 1; }
           echo "OK: $WHEEL"
 
