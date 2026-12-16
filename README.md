@@ -9,7 +9,7 @@
 A native HIP/ROCm port of the [`custom_rasterizer`][upstream] CUDA extension
 (`custom_rasterizer_kernel`) used by [Hunyuan3D][hunyuan3d] and the
 [ComfyUI-Hunyuan3DWrapper][wrapper] nodes. It builds as a drop-in replacement
-for the upstream wheel: same package names, same Python API, same
+for the upstream wheel with the same package names, same Python API, and same
 rasterization semantics, compiled from a shared HIP/C++ source for AMD GPUs
 (`gfx1030` through `gfx1201`). Face indices from the GPU kernel are
 bit-identical to the C++ CPU reference on tested hardware.
@@ -18,29 +18,30 @@ bit-identical to the C++ CPU reference on tested hardware.
 
 1. **Signed 64-bit depth packing (`atomicCAS`).** Upstream packed the
    `(depth, face-id)` z-buffer token as `uint64_t` and compared it with an
-   unsigned 64-bit `atomicMin`. For negative quantized depths (the high bit
-   set) that ordering inverts: tokens that should sort as "nearer" compare as
-   huge unsigned values, so the GPU keeps the *farther* face. Any mesh with
-   depth around zero (sinusoidal surfaces, the Hunyuan3D benchmark grid) hit
-   this on roughly half of covered pixels. `src/rasterizer_hip.hip` now packs
-   the key in signed order and resolves the z-buffer with a race-free 64-bit
-   `atomicCAS` compare-and-swap loop (`atomic_min_int64`), matching the CPU
-   path's signed `std::min`. The CUDA compatibility path uses the native
-   signed `atomicMin(long long*, long long)` overload.
+   unsigned 64-bit `atomicMin`. For negative quantized depths (when the high
+   bit is set) that ordering inverts so tokens that should sort as "nearer"
+   compare as huge unsigned values and the GPU keeps the *farther* face. Any
+   mesh with depth around zero like sinusoidal surfaces or the Hunyuan3D
+   benchmark grid hit this on roughly half of covered pixels.
+   `src/rasterizer_hip.hip` now packs the key in signed order and resolves the
+   z-buffer with a race-free 64-bit `atomicCAS` compare-and-swap loop
+   (`atomic_min_int64`), matching the CPU path's signed `std::min`. The CUDA
+   compatibility path uses the native signed `atomicMin(long long*, long long)`
+   overload.
 
 2. **Edge-function rounding parity (`-ffp-contract=off` / `--fmad=false`).**
    The edge test `calculateSignedArea2` computes `cross1 - cross2` from two
    products. With FMA contraction enabled, the HIP compiler fuses the final
    subtraction into one of the products and the edge function rounds 1 ulp
    differently than the host compiler. Pixels whose centers lie exactly on a
-   shared triangle diagonal (a true tie: both triangles in-bounds, identical
-   depth) then pick different winners on CPU vs GPU. The build now disables
-   contraction on both toolchains — `-ffp-contract=off` for the host compiler
-   and `--fmad=false` (or `-ffp-contract=off` for hipcc-on-clang, which
-   rejects `--fmad`) for the device compiler — so host and device round
-   identically. Measured effect on the 512x512 benchmark mesh: max
-   barycentric drift vs the CPU reference went from non-zero (2 tie pixels
-   per 262144) to `0.0`.
+   shared triangle diagonal (a true tie where both triangles are in-bounds
+   with identical depth) then pick different winners on CPU vs GPU. The build
+   now disables contraction on both toolchains: `-ffp-contract=off` for the
+   host compiler and `--fmad=false` (or `-ffp-contract=off` for
+   hipcc-on-clang, which rejects `--fmad`) for the device compiler, so host
+   and device round identically. Measured effect on the 512x512 benchmark
+   mesh: max barycentric drift vs the CPU reference went from non-zero (2 tie
+   pixels per 262144) to `0.0`.
 
 3. **Modular ROCm SDK (TheRock) runtime loading.** The extension is built as
    `custom_rasterizer_kernel._C` with transitive `DT_RPATH` entries
@@ -52,16 +53,16 @@ bit-identical to the C++ CPU reference on tested hardware.
    honouring a parent object's RPATH once the dependency search crosses an
    intermediate object with its own `DT_RUNPATH` (`libc10_hip.so` has one),
    which otherwise breaks transitive dependencies like
-   `librocm-openblas.so.0` inside ROCm 7.x/10.x containers — without having
-   to set `LD_LIBRARY_PATH` by hand.
+   `librocm-openblas.so.0` inside ROCm 7.x/10.x containers without having to
+   set `LD_LIBRARY_PATH` by hand
 
 ## Requirements
 
 - Linux with a ROCm-enabled PyTorch build (`torch.version.hip is not None`),
   or a CUDA-enabled PyTorch for the compatibility build.
-- An AMD GPU from the RDNA3/RDNA4 families for the native HIP kernels
-  (tested on `gfx1201`; default fallback build targets are
-  `gfx1100;gfx1200;gfx1201`).
+- An AMD GPU from the RDNA2, RDNA3, or RDNA4 families (`gfx1030` through
+  `gfx1201`) for the native HIP kernels (tested on `gfx1201`; default
+  fallback build targets are `gfx1100;gfx1200;gfx1201`).
 - Python 3.10-3.14 (see the compatibility matrix below).
 
 ## Installation
@@ -69,27 +70,27 @@ bit-identical to the C++ CPU reference on tested hardware.
 Install a ROCm PyTorch build first, for example:
 
 ```bash
-pip install torch --index-url https://download.pytorch.org/whl/rocm7.1
+pip install torch --index-url [https://download.pytorch.org/whl/rocm7.1](https://download.pytorch.org/whl/rocm7.1)
 # or an official container:
 #   docker run -d --device=/dev/kfd --device=/dev/dri \
-#     rocm/pytorch:rocm10.2.0_ubuntu24.04_py3.12_pytorch_release_2.13.0 sleep infinity
+#     rocm/pytorch:rocm10.2.0_ubuntu24.04_py3.12_pytorch_release_2.15.0 sleep infinity
 ```
 
 ### Prebuilt wheels (Linux x86_64, manylinux)
 
 Releases ship platform-specific `manylinux_x86_64` wheels with the compiled
 HIP extension (`custom_rasterizer_kernel/_C*.so`) prebuilt for
-`gfx1030;gfx1100;gfx1101;gfx1102;gfx1200;gfx1201`. The PyTorch/ROCm shared
-libraries are deliberately not bundled; they resolve at runtime from the
-installed ROCm PyTorch (RPATH + modular SDK preload). With a ROCm PyTorch
-already installed:
+`gfx1030;gfx1100;gfx1101;gfx1102;gfx1200;gfx1201`. The PyTorch and ROCm
+shared libraries are deliberately not bundled; they resolve at runtime from
+the installed ROCm PyTorch via RPATH and modular SDK preload. With a ROCm
+PyTorch already installed:
 
 ```bash
 pip install custom-rasterizer-rocm
 ```
 
 The wheel's `torch>=2.5` dependency is satisfied by any ROCm/CUDA torch
-build; pip does not upgrade an existing ROCm torch installation.
+build, so pip does not upgrade an existing ROCm torch installation.
 
 ### Source builds
 
@@ -123,7 +124,7 @@ PYTORCH_ROCM_ARCH="gfx1100;gfx1201" python3 -m pip wheel --no-build-isolation . 
 
 With ComfyUI, install the package into the same Python environment as
 ComfyUI; the Hunyuan3D wrapper nodes import `custom_rasterizer` and pick up
-this build without any wrapper changes.
+this build without any wrapper changes
 
 ### Docker
 
@@ -174,12 +175,12 @@ Python compatibility matrix (build, import, `readelf -d` RPATH check, and
 | 3.13.18 | 2.9.1+rocm6.4 | 7 passed, 5 skipped | 12/12 on GPU |
 | 3.14.4  | 2.9.1+rocm6.4 | 7 passed, 5 skipped | 12/12 on GPU |
 
-All 12 tests (7 CPU + 5 HIP-to-CPU parity) are covered by the suite; the
-matrix runs were executed on CPU-only hosts with `HIP_VISIBLE_DEVICES=`
-intentionally emptied, so the 5 parity tests skip by design there. With a
-ROCm GPU visible the same suite runs 12/12 with 0 skipped — verified in
-full on Python 3.12.3 / PyTorch `2.15.0+rocm10.2.0` / `gfx1201`
-(`12 passed, 0 skipped`).
+All 12 core rasterizer tests (7 CPU + 5 HIP-to-CPU parity) are covered by the
+suite; the matrix runs were executed on CPU-only hosts with
+`HIP_VISIBLE_DEVICES=` intentionally emptied, so the 5 parity tests skip by
+design there. With a ROCm GPU visible the same suite runs 12/12 with 0
+skipped, verified in full on Python 3.12.3 / PyTorch `2.15.0+rocm10.2.0` /
+`gfx1201` (`12 passed, 0 skipped`).
 
 ### ComfyUI benchmark
 
@@ -215,38 +216,27 @@ cd benchmarks/comfyui && ./benchctl up && ./benchctl benchmark
 ```
 
 `scripts/verify_gpu_after_stop.sh` rebuilds the extension inside the
-benchmark container and re-runs the full pytest + benchmark suite on the GPU.
+benchmark container and re-runs the full pytest + benchmark suite on the GPU
 
 ## PyPI publishing
 
-Releases are published to PyPI through Trusted Publishing (OIDC): publishing
-`.github/workflows/publish.yml` runs on `release: published`, builds wheels
-and the sdist on both `ubuntu-latest` (Linux ROCm) and `windows-latest`
-against a ROCm PyTorch wheel, and uploads everything with
-`pypa/gh-action-pypi-publish@release/v1` inside the `pypi` environment
-(`permissions: id-token: write`). No API token is stored anywhere.
+Releases are published to PyPI through Trusted Publishing (OIDC). When a
+GitHub release is published, `.github/workflows/publish.yml` runs on
+`ubuntu-latest`, installs `hip-dev` from the ROCm apt repository, builds the
+platform-specific `manylinux_x86_64` wheel and sdist against a ROCm PyTorch
+wheel, runs `auditwheel repair` to keep PyTorch and ROCm runtime libraries
+unbundled, and uploads everything with `pypa/gh-action-pypi-publish@release/v1`
+inside the `pypi` environment (`permissions: id-token: write`). No API token
+is stored anywhere.
 
-Windows wheel building is wired into CI, but full on-hardware GPU parity is
-verified on Linux ROCm (`gfx1201`); Windows GPU testing is experimental.
-On Windows the extension loads its HIP/CUDA DLLs through
+Prebuilt wheels are published for Linux ROCm (`x86_64`), while Windows
+supports source builds when a local HIP SDK is installed. Full on-hardware
+GPU parity is verified on Linux ROCm (`gfx1201`); Windows GPU testing is
+experimental. On Windows the extension loads its HIP/CUDA DLLs through
 `os.add_dll_directory` registration in the package `__init__` (no
-`RTLD_GLOBAL`/RPATH machinery); the build uses `/O2 /fp:precise` on the host
-side with FMA contraction disabled on the device compiler to keep the
+`RTLD_GLOBAL`/RPATH machinery), and the build uses `/O2 /fp:precise` on the
+host side with FMA contraction disabled on the device compiler to keep the
 edge-function rounding identical across platforms.
-
-The pending publisher configuration on pypi.org (one-time, requires repo
-admin access to complete):
-
-| Setting | Value |
-|---------|-------|
-| PyPI project name | `custom-rasterizer-rocm` |
-| Owner | `mechagdynia` |
-| Repository name | `custom-rasterizer-rocm` |
-| Workflow name | `publish.yml` |
-| Environment name | `pypi` |
-
-Until that pending publisher is registered, the publish job will fail its
-OIDC exchange; the build job and CI remain unaffected.
 
 ## License / attribution
 
