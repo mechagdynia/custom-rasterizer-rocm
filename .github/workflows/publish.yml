@@ -100,7 +100,12 @@ jobs:
       # the wheel to keep it small and PyPI-compliant.
       - name: auditwheel repair (exclude torch/ROCm libs)
         run: |
+          # Make torch's bundled libs visible to auditwheel's lddtree
+          # (libtorch_python.so lives in torch/lib and is excluded below
+          # anyway; the search path only needs to satisfy the resolver).
+          TORCH_LIB="$(python -c 'import os, torch; print(os.path.join(os.path.dirname(torch.__file__), "lib"))')"
           python -m auditwheel repair dist/*.whl -w dist-repaired/ \
+            --lib-sys-path "$TORCH_LIB" \
             --exclude libtorch_hip.so --exclude libtorch_cpu.so \
             --exclude libtorch_cuda.so --exclude libtorch.so \
             --exclude libc10_hip.so --exclude libc10.so \
