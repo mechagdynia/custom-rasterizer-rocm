@@ -75,11 +75,37 @@ pip install torch --index-url https://download.pytorch.org/whl/rocm7.1
 #     rocm/pytorch:rocm10.2.0_ubuntu24.04_py3.12_pytorch_release_2.13.0 sleep infinity
 ```
 
-Then build and install this package (build isolation must be off so the
-build sees the installed torch):
+### Prebuilt wheels (Linux x86_64, manylinux)
+
+Releases ship platform-specific `manylinux_x86_64` wheels with the compiled
+HIP extension (`custom_rasterizer_kernel/_C*.so`) prebuilt for
+`gfx1030;gfx1100;gfx1101;gfx1102;gfx1200;gfx1201`. The PyTorch/ROCm shared
+libraries are deliberately not bundled; they resolve at runtime from the
+installed ROCm PyTorch (RPATH + modular SDK preload). With a ROCm PyTorch
+already installed:
+
+```bash
+pip install custom-rasterizer-rocm
+```
+
+The wheel's `torch>=2.5` dependency is satisfied by any ROCm/CUDA torch
+build; pip does not upgrade an existing ROCm torch installation.
+
+### Source builds
+
+Building from source requires the ROCm HIP compiler (`hipcc`, e.g. the
+`hip-dev` package from the ROCm apt repo) and build isolation off so the
+build sees the installed torch:
 
 ```bash
 pip install --no-build-isolation .
+```
+
+To force a source build even when a prebuilt wheel exists (for example to
+target your own GPU architectures):
+
+```bash
+pip install --no-binary custom-rasterizer-rocm --no-build-isolation custom-rasterizer-rocm
 ```
 
 To build a wheel:

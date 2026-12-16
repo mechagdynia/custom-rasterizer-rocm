@@ -1,13 +1,27 @@
 name: Publish to PyPI
 
+# Build jobs run on release:published (real releases) and on manual
+# workflow_dispatch runs (test builds before tagging a new version). The
+# publish job itself only ever runs for release:published.
 on:
   release:
     types: [published]
+  workflow_dispatch:
 
 jobs:
+  # NOTE on Windows (win_amd64): no CI job is defined because the ROCm
+  # PyTorch wheels (torch+rocm6.4) are Linux-only and windows-latest
+  # runners have no HIP SDK, so a native extension build cannot run there.
+  # setup.py already supports win32 source builds when a HIP SDK is present
+  # (HIP_PATH / ROCM_PATH are detected by _windows_hip_sdk_dirs()); Windows
+  # users should install from sdist on a machine with the HIP SDK installed:
+  #   pip install --no-binary custom-rasterizer-rocm --no-build-isolation custom-rasterizer-rocm
   build-linux:
-    name: Build Linux wheel (ROCm)
+    name: Build Linux wheel (ROCm, manylinux)
     runs-on: ubuntu-latest
+    env:
+      # Portable wheel targets; override per release if needed.
+      PYTORCH_ROCM_ARCH: "gfx1030;gfx1100;gfx1101;gfx1102;gfx1200;gfx1201"
     steps:
       - uses: actions/checkout@v4
 
@@ -15,34 +29,154 @@ jobs:
         with:
           python-version: "3.12"
 
+      # hipcc + HIP headers from the ROCm 6.4 apt repo, matching the
+      # torch==2.9.1+rocm6.4 wheel used below. setup.py detects hipcc on
+      # PATH and compiles the .hip sources into custom_rasterizer_kernel/_C
+      # instead of skipping the native extension. The key at
+      # https://repo.radeon.com/rocm/rocm.gpg.key signs the repo's
+      # dists/*/Release file (verified: "Good signature from AMD MLSE
+      # DevOps"); the older /rocm/apt/debian/rocm.gpg.key path 404s.
+      - name: Install ROCm HIP compiler (hip-dev)
+        run: |
+          sudo mkdir -p /etc/apt/keyrings
+          wget -q -O - https://repo.radeon.com/rocm/rocm.gpg.key \
+            | sudo gpg --dearmor -o /etc/apt/keyrings/rocm.gpg
+          echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/rocm.gpg] https://repo.radeon.com/rocm/apt/6.4.4 noble main" \
+            | sudo tee /etc/apt/sources.list.d/rocm.list
+          sudo apt-get update
+          # Headers beyond hip-dev are required: torch's
+          # headeronly/util/complex.h includes <thrust/complex.h> (rocthrust-dev)
+          # and ATen/hip/HIPContextLight.h includes <hipsparse/hipsparse.h>
+          # (hipsparse-dev) and <hipblas/hipblas.h> (hipblas-dev); none of
+          # these are pulled in by hip-dev. All -dev packages are headers +
+          # CMake metadata only (verified via the 6.4.4 package pool:
+          # hipblaslt-dev is 28 KB, rocsparse-dev 100 KB, hipblas-dev 100 KB),
+          # so --no-install-recommends keeps the runner lean.
+          sudo apt-get install -y --no-install-recommends \
+            hip-dev rocthrust-dev hipsparse-dev hipsolver-dev hipblas-dev \
+            hipblaslt-dev rocsparse-dev rocsolver-dev hipfft-dev hiprand-dev \
+            rocfft-dev
+          hipcc --version
+          test -f /opt/rocm/include/thrust/complex.h \
+            || { echo "::error::thrust/complex.h missing from ROCm install"; exit 1; }
+          test -f /opt/rocm/include/hipsparse/hipsparse.h \
+            || { echo "::error::hipsparse/hipsparse.h missing from ROCm install"; exit 1; }
+          test -f /opt/rocm/include/hipblas/hipblas.h \
+            || { echo "::error::hipblas/hipblas.h missing from ROCm install"; exit 1; }
+          test -f /opt/rocm/include/hipblaslt/hipblaslt.h \
+            || { echo "::error::hipblaslt/hipblaslt.h missing from ROCm install"; exit 1; }
+          test -f /opt/rocm/include/hipsolver/hipsolver.h \
+            || { echo "::error::hipsolver/hipsolver.h missing from ROCm install"; exit 1; }
+          test -f /opt/rocm/include/rocsolver/rocsolver.h \
+            || { echo "::error::rocsolver/rocsolver.h missing from ROCm install"; exit 1; }
+          test -f /opt/rocm/include/hipfft/hipfft.h \
+            || { echo "::error::hipfft/hipfft.h missing from ROCm install"; exit 1; }
+          test -f /opt/rocm/include/hiprand/hiprand.h \
+            || { echo "::error::hiprand/hiprand.h missing from ROCm install"; exit 1; }
+
       # setup.py imports torch at build time and reads HIP link flags from
       # the installed torch, so build isolation must stay off (same
       # requirement as scripts/build_wheel.sh and the Dockerfile). The
-      # torch==2.9.1+rocm6.4 wheels are Linux-only (cp310-cp314 manylinux);
-      # windows-latest has no ROCm PyTorch at all, so the wheel is built
-      # here only.
+      # torch==2.9.1+rocm6.4 wheels are Linux-only (cp310-cp314 manylinux).
       - name: Install ROCm PyTorch and build requirements
         run: |
           python -m pip install --upgrade pip "setuptools>=77" wheel
           python -m pip install "torch==2.9.1+rocm6.4" \
             --index-url https://download.pytorch.org/whl/rocm6.4
-          python -m pip install build
+          python -m pip install build auditwheel
 
       # The sdist is built with build isolation (metadata-only, torch is not
-      # needed for it); the wheel must see the installed torch.
+      # needed for it). The wheel is built via `python -m build --no-isolation
+      # --wheel`: `pip wheel` builds through a PEP 517 hook whose stdout is
+      # swallowed, and pip's build_dir handling can make setup.py re-run the
+      # metadata-only in-tree path; a direct build wheel invocation guarantees
+      # the extension compiles in the same interpreter that has torch+hipcc.
       - name: Build sdist and wheel
         run: |
           python -m build --sdist
-          python -m pip wheel --no-build-isolation --no-deps . -w dist/
+          python -m build --wheel --no-isolation --outdir dist/
+          # Fail fast if the wheel lacks the compiled extension. zipfile -l
+          # pads columns and ends lines with trailing spaces, so the check
+          # matches on the .so suffix without an end-of-line anchor.
+          WHEEL_BUILT=$(ls dist/custom_rasterizer_rocm-*-linux_x86_64.whl)
+          python -m zipfile -l "$WHEEL_BUILT" \
+            | grep -F 'custom_rasterizer_kernel/_C' \
+            | grep -F '.so' \
+            || { echo "::error::wheel built without the native _C extension"; exit 1; }
+          python -m zipfile -l "$WHEEL_BUILT" | head -5
+          ls -la dist/
+
+      # Repair the wheel into manylinux compliance. All PyTorch/ROCm runtime
+      # shared libraries are provided by the user's ROCm PyTorch install at
+      # runtime (resolved via the $ORIGIN-relative RPATH and the modular SDK
+      # preload in custom_rasterizer_kernel/__init__.py), so they are excluded
+      # from the wheel to keep it small and PyPI-compliant. auditwheel matches
+      # --exclude against basenames with fnmatch globs, so versioned sonames
+      # and transitive deps (libMIOpen, libamd_comgr, libtorch_python, ...)
+      # are covered by the prefix globs below.
+      - name: auditwheel repair (exclude torch/ROCm libs)
+        run: |
+          # Make torch's bundled libs visible to auditwheel's lddtree via
+          # LD_LIBRARY_PATH (auditwheel has no --lib-sys-path flag;
+          # libtorch_python.so lives in torch/lib and is excluded below
+          # anyway - the search path only needs to satisfy the resolver).
+          TORCH_LIB="$(python -c 'import os, torch; print(os.path.join(os.path.dirname(torch.__file__), "lib"))')"
+          LD_LIBRARY_PATH="$TORCH_LIB${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+            python -m auditwheel repair dist/*.whl -w dist-repaired/ \
+            --exclude 'libtorch*' --exclude 'libc10*' --exclude 'libshm*' \
+            --exclude 'libamdhip64*' --exclude 'libhsa-runtime64*' \
+            --exclude 'libamd_comgr*' --exclude 'libhiprtc*' \
+            --exclude 'librocm*' --exclude 'libroctracer*' \
+            --exclude 'libkineto*' --exclude 'libMIOpen*' \
+            --exclude 'librocblas*' --exclude 'libhipblas*' \
+            --exclude 'librocsparse*' --exclude 'libhipsparse*' \
+            --exclude 'librocsolver*' --exclude 'libhipsolver*' \
+            --exclude 'librocfft*' --exclude 'libhipfft*' \
+            --exclude 'librocrand*' --exclude 'libhiprand*' \
+            --exclude 'librccl*' --exclude 'libcudart*'
+          ls -la dist-repaired/
+
+      # Fail fast if the wheel is not a real platform binary wheel with the
+      # compiled extension inside, or if any produced wheel exceeds 50 MB
+      # (PyTorch/ROCm runtime libs must stay excluded; PyPI's limit is 100 MB
+      # per file and the wheel should be a few MB).
+      - name: Verify platform-specific wheel with _C binary
+        run: |
+          WHEEL=$(ls dist-repaired/*.whl)
+          case "$WHEEL" in
+            *py3-none-any*)
+              echo "::error::wheel is platform-independent (py3-none-any); the native extension was not compiled"
+              exit 1
+              ;;
+            *manylinux*x86_64*) ;;
+            *)
+              echo "::error::unexpected wheel platform tag: $WHEEL"
+              exit 1
+              ;;
+          esac
+          python -m zipfile -l "$WHEEL" | grep -F 'custom_rasterizer_kernel/_C' | grep -F '.so' \
+            || { echo "::error::no _C*.so inside $WHEEL"; exit 1; }
+          MAX_SIZE=52428800
+          for whl in dist/*.whl dist-repaired/*.whl; do
+            size=$(stat -c %s "$whl")
+            if [ "$size" -gt "$MAX_SIZE" ]; then
+              echo "::error::$whl is $size bytes (> 50 MB); torch/ROCm runtime libs were vendored into the wheel"
+              exit 1
+            fi
+          done
+          echo "OK: $WHEEL ($(stat -c %s "$WHEEL") bytes)"
 
       - name: Upload dist artifacts
         uses: actions/upload-artifact@v4
         with:
           name: dist-linux
-          path: dist/
+          path: |
+            dist/
+            dist-repaired/
 
   publish:
     name: Publish release
+    if: github.event_name == 'release'
     needs: [build-linux]
     runs-on: ubuntu-latest
     environment: pypi
