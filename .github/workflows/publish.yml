@@ -32,10 +32,14 @@ jobs:
       # hipcc + HIP headers from the ROCm 6.4 apt repo, matching the
       # torch==2.9.1+rocm6.4 wheel used below. setup.py detects hipcc on
       # PATH and compiles the .hip sources into custom_rasterizer_kernel/_C
-      # instead of skipping the native extension.
+      # instead of skipping the native extension. The key at
+      # https://repo.radeon.com/rocm/rocm.gpg.key signs the repo's
+      # dists/*/Release file (verified: "Good signature from AMD MLSE
+      # DevOps"); the older /rocm/apt/debian/rocm.gpg.key path 404s.
       - name: Install ROCm HIP compiler (hip-dev)
         run: |
-          wget -q -O - https://repo.radeon.com/rocm/apt/debian/rocm.gpg.key \
+          sudo mkdir -p /etc/apt/keyrings
+          wget -q -O - https://repo.radeon.com/rocm/rocm.gpg.key \
             | sudo gpg --dearmor -o /etc/apt/keyrings/rocm.gpg
           echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/rocm.gpg] https://repo.radeon.com/rocm/apt/6.4.4 noble main" \
             | sudo tee /etc/apt/sources.list.d/rocm.list
