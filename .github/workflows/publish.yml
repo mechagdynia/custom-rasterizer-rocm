@@ -86,11 +86,18 @@ jobs:
           python -m pip install build auditwheel
 
       # The sdist is built with build isolation (metadata-only, torch is not
-      # needed for it); the wheel must see the installed torch and hipcc.
+      # needed for it). The wheel is built via `python -m build --no-isolation
+      # --wheel`: `pip wheel` builds through a PEP 517 hook whose stdout is
+      # swallowed, and pip's build_dir handling can make setup.py re-run the
+      # metadata-only in-tree path; a direct build wheel invocation guarantees
+      # the extension compiles in the same interpreter that has torch+hipcc.
       - name: Build sdist and wheel
         run: |
           python -m build --sdist
-          python -m pip wheel --no-build-isolation --no-deps . -w dist/
+          python -m build --wheel --no-isolation --outdir dist/
+          python -m zipfile -l dist/custom_rasterizer_rocm-*.whl \
+            | grep -E 'custom_rasterizer_kernel/_C.*\.so$' \
+            || { echo "::error::wheel built without the native _C extension"; exit 1; }
 
       # Repair the wheel into manylinux compliance. The linked PyTorch/ROCm
       # shared libraries (libtorch*, libc10*, libamdhip64*, libhsa-runtime64*,
