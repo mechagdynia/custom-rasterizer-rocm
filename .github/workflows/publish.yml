@@ -22,8 +22,11 @@ jobs:
             --index-url https://download.pytorch.org/whl/rocm6.4
           python -m pip install build
 
+      # setup.py imports torch at build time and needs the installed torch
+      # for the HIP link flags, so build isolation must stay off (same
+      # requirement as scripts/build_wheel.sh and the Dockerfile).
       - name: Build wheel and sdist
-        run: python -m build
+        run: python -m build --no-isolation
 
       - name: Upload dist artifacts
         uses: actions/upload-artifact@v4
@@ -47,8 +50,11 @@ jobs:
           python -m pip install "torch==2.9.1+rocm6.4" --index-url https://download.pytorch.org/whl/rocm6.4
           python -m pip install build
 
+      # See build-linux: setup.py needs the installed torch, so no build
+      # isolation. (The Windows HIP SDK is not on windows-latest runners;
+      # setup.py degrades to a metadata-only wheel there.)
       - name: Build wheel and sdist
-        run: python -m build
+        run: python -m build --no-isolation
 
       - name: Upload dist artifacts
         uses: actions/upload-artifact@v4
