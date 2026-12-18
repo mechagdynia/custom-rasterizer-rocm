@@ -50,14 +50,28 @@ jobs:
         with:
           python-version: ${{ github.event.inputs.python-version || '3.12' }}
 
-      - name: Install MSVC (via vswhere / VS image)
+      - name: Set up MSVC developer environment (vcvarsall)
+        shell: bash
         run: |
-          # windows-latest ships VS 2022 Build Tools; locate vcvarsall so the
-          # HIP SDK's clang-cl/MSVC host toolchain resolves.
-          "C:/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe" \
+          # windows-latest ships VS Build Tools. The hipcc.exe launcher
+          # spawns the MSVC host compiler (cl.exe/link.exe), which only
+          # resolves inside a VS dev shell — without this the compile fails
+          # with "CreateProcess failed: The system cannot find the file
+          # specified" even though vswhere finds the installation. Each
+          # workflow step is a fresh process, so capture the post-vcvarsall
+          # environment to a file and re-source it in the build step.
+          VS_PATH=$("C:/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe" \
             -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 \
-            -property installationPath
-          where cl.exe || echo "cl.exe not on base PATH (expected; dev shell supplies it)"
+            -property installationPath | tr -d '\r')
+          echo "Visual Studio at: $VS_PATH"
+          VCVARS_WIN="$(cygpath -w "$VS_PATH")\\VC\\Auxiliary\\Build\\vcvarsall.bat"
+          test -f "$(cygpath -u "$VCVARS_WIN")" || { echo "::error::vcvarsall.bat not found at $VCVARS_WIN"; exit 1; }
+          printf '@call "%s" x64 >nul\r\n@set\r\n' "$VCVARS_WIN" > dump_env.bat
+          cmd //c dump_env.bat | tr -d '\r' | grep -E '^(PATH|INCLUDE|LIB|LIBPATH)=' > msvc_env.txt
+          test -s msvc_env.txt || { echo "::error::failed to capture MSVC environment"; exit 1; }
+          rm -f dump_env.bat
+          grep -q '^PATH=' msvc_env.txt || { echo "::error::no PATH in captured env"; exit 1; }
+          echo "captured $(wc -l < msvc_env.txt) environment variables"
 
       - name: Install ROCm PyTorch + HIP SDK (Windows, TheRock)
         run: |
@@ -115,6 +129,13 @@ jobs:
 
       - name: Build win_amd64 wheel (no build isolation)
         run: |
+          # Re-enter the MSVC dev shell captured in the setup step so
+          # hipcc.exe can spawn cl.exe/link.exe (CreateProcess needs them
+          # on PATH; torch's cpp_extension only warns when cl is missing).
+          set -a
+          source <(sed 's/^/export /' msvc_env.txt)
+          set +a
+          where cl.exe >/dev/null || { echo "::error::cl.exe still not on PATH after vcvarsall"; exit 1; }
           python -m build --wheel --no-isolation --outdir dist/
           WHEEL=$(ls dist/custom_rasterizer_rocm-*-win_amd64.whl)
           echo "Built: $WHEEL"
