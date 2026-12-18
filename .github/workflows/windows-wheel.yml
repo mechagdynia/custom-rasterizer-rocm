@@ -150,7 +150,7 @@ jobs:
           # on PATH; torch's cpp_extension only warns when cl is missing).
           # msvc_env.sh contains shell-safe single-quoted export lines.
           source msvc_env.sh
-          where cl.exe >/dev/null || { echo "::error::cl.exe still not on PATH after vcvarsall"; exit 1; }
+          command -v cl.exe >/dev/null || { echo "::error::cl.exe still not on PATH after vcvarsall"; exit 1; }
           python -m build --wheel --no-isolation --outdir dist/
           WHEEL=$(ls dist/custom_rasterizer_rocm-*-win_amd64.whl)
           echo "Built: $WHEEL"
