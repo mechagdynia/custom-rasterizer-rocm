@@ -231,8 +231,27 @@ def _windows_host_flags() -> list[str]:
     ships with; ``/fp:precise`` pins IEEE-strict host rounding so the edge
     function rounds identically to the device compiler (whose contraction is
     disabled separately -- see ``_device_no_fma_flags``).
+
+    When the host compiler is clang-cl (or AMD's amdclang-cl wrapper) -- the
+    CI builds extensions with ROCm's bundled clang-cl because AMD's Windows
+    PyTorch itself is clang-cl-built and cl.exe cannot link its
+    clang-cl-exported c10.lib (C++11 inheriting-ctor ABI bug,
+    llvm/llvm-project#174204 / TheRock#2733) -- ``/O2`` and ``/fp:precise``
+    keep their MSVC meaning, but /fp:precise does NOT guarantee that clang
+    front-end FMA contraction stays off, so ``/clang:-ffp-contract=off`` is
+    appended for exact host/device parity (mirrors the device-side flag in
+    ``_device_no_fma_flags``).
     """
-    return ["/O2", "/fp:precise"]
+    flags = ["/O2", "/fp:precise"]
+    compiler = (
+        os.environ.get("CXX")
+        or os.environ.get("CC")
+        or ""
+    )
+    base = os.path.basename(compiler).lower()
+    if base in ("clang-cl", "clang-cl.exe", "amdclang-cl", "amdclang-cl.exe"):
+        flags.append("/clang:-ffp-contract=off")
+    return flags
 
 
 def _windows_hip_sdk_dirs() -> dict[str, Path]:
@@ -503,6 +522,10 @@ def _build_extension():
             # _device_no_fma_flags).
             cxx_flags = _windows_host_flags()
             device_flags = ["-O2"] + _device_no_fma_flags()
+            # CI log audit: prove which host-compiler branch fired (the
+            # clang-cl path adds /clang:-ffp-contract=off).
+            print("host flags:", " ".join(cxx_flags))
+            print("device flags:", " ".join(device_flags))
             extension_factory = CppExtension
             # Windows HIP SDK / CUDA toolkit / modular-SDK directories (no
             # RPATH: DLL search order is handled at runtime by

@@ -67,8 +67,39 @@ setup_mod = _load_setup_module()
 
 
 class TestWindowsHostFlags:
-    def test_windows_host_flags_are_msvc_precise(self):
+    def test_windows_host_flags_are_msvc_precise(self, monkeypatch):
+        # Plain cl.exe (or no compiler env set) keeps the pure MSVC pair.
+        for var in ("CXX", "CC"):
+            monkeypatch.delenv(var, raising=False)
         assert setup_mod._windows_host_flags() == ["/O2", "/fp:precise"]
+
+    def test_windows_host_flags_with_cl_exe_env(self, monkeypatch):
+        monkeypatch.setenv("CXX", "cl.exe")
+        monkeypatch.setenv("CC", "cl.exe")
+        assert setup_mod._windows_host_flags() == ["/O2", "/fp:precise"]
+
+    def test_windows_host_flags_clang_cl_adds_no_fp_contract(self, monkeypatch):
+        # ROCm's clang-cl (or AMD's amdclang-cl) host build must ALSO disable
+        # clang front-end FMA contraction explicitly: /fp:precise keeps MSVC
+        # semantics but does not stop clang from fusing mul+add.
+        monkeypatch.setenv("CXX", "clang-cl")
+        monkeypatch.delenv("CC", raising=False)
+        assert setup_mod._windows_host_flags() == [
+            "/O2", "/fp:precise", "/clang:-ffp-contract=off",
+        ]
+
+    def test_windows_host_flags_amdclang_cl_adds_no_fp_contract(self, monkeypatch):
+        monkeypatch.setenv("CC", "amdclang-cl.exe")
+        monkeypatch.delenv("CXX", raising=False)
+        assert setup_mod._windows_host_flags() == [
+            "/O2", "/fp:precise", "/clang:-ffp-contract=off",
+        ]
+
+    def test_windows_host_flags_cc_fallback_when_cxx_unset(self, monkeypatch):
+        # CC is consulted only when CXX is unset (matches distutils order).
+        monkeypatch.delenv("CXX", raising=False)
+        monkeypatch.setenv("CC", "clang-cl.exe")
+        assert "/clang:-ffp-contract=off" in setup_mod._windows_host_flags()
 
     def test_windows_host_flags_preserve_fma_parity_flag_pair(self, monkeypatch):
         # /fp:precise pins host rounding; the device side must disable FMA
@@ -76,9 +107,21 @@ class TestWindowsHostFlags:
         # to win32 so _device_no_fma_flags() takes the Windows branch
         # (direct -ffp-contract=off, no hipcc probe) on Linux runners too.
         monkeypatch.setattr(setup_mod.sys, "platform", "win32")
+        for var in ("CXX", "CC"):
+            monkeypatch.delenv(var, raising=False)
         host = setup_mod._windows_host_flags()
         device = setup_mod._device_no_fma_flags()
         assert "/fp:precise" in host
+        assert "-ffp-contract=off" in device
+
+    def test_windows_host_flags_clang_cl_fma_parity_pair(self, monkeypatch):
+        # clang-cl host + clang-contract device flags stay in parity.
+        monkeypatch.setattr(setup_mod.sys, "platform", "win32")
+        monkeypatch.setenv("CXX", "clang-cl")
+        host = setup_mod._windows_host_flags()
+        device = setup_mod._device_no_fma_flags()
+        assert "/fp:precise" in host
+        assert "/clang:-ffp-contract=off" in host
         assert "-ffp-contract=off" in device
 
 

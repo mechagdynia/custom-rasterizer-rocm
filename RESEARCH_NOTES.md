@@ -185,34 +185,46 @@ Research performed on 2026-12-12 before changing the rasterizer sources.
     stage passes (run 50333466208: all three .obj files build, including
     `rasterizer_hip.hip` -> device code + hipLink).
 16. **The AMD ROCm Windows torch `c10.lib` is missing the inherited
-    `c10::ValueError` constructor export (known upstream bug).** Run
-    50333466208 fails only at the final link:
+    `c10::ValueError` constructor export (known upstream bug) — resolved
+    by building the extension with ROCm's `clang-cl.exe`.** Run
+    50333466208 failed only at the final link:
     `LNK2001: unresolved external symbol "__declspec(dllimport) ...
     c10::ValueError::ValueError(c10::SourceLocation, std::string)"`
     (`__imp_??0ValueError@c10@@QEAA@USourceLocation@1@V?$basic_string@...`),
     then `LNK1120: 1 unresolved externals`. Root cause:
     [ROCm/TheRock#2733](https://github.com/ROCm/TheRock/issues/2733) /
     [llvm/llvm-project#174204](https://github.com/llvm/llvm-project/issues/174204)
-    -- `class C10_API ValueError : public Error { using Error::Error; };`
-    in `c10/util/Exception.h`: the compiler does not dllexport the
-    inherited constructor, and AMD's Windows torch build's `c10.lib`
-    therefore lacks it (CUDA torch wheels export it fine; `dumpbin
-    /linkermember` on AMD's `c10.lib` confirms absence). Any torch C++
-    extension whose objects reference that ctor cannot link against the
-    AMD Windows torch wheels as shipped. Documented workarounds for the
-    next session (NOT yet applied; CI retry budget was exhausted):
-    (a) patch the runner's `torch/include/c10/util/Exception.h` in the CI
-    install step to replace `using Error::Error;` in `ValueError` (and
-    siblings) with an explicit in-class delegating constructor
-    (`ValueError(c10::SourceLocation loc, std::string msg)
-    : Error(std::move(msg)) {}`), which makes the ctor inline and removes
-    the dllimport reference entirely (community-verified per
-    TheRock#1490 comments); (b) AMD's suggested extension-build flags
-    `-DC10_BUILD_MAIN_LIB -DTORCH_HIP_BUILD_MAIN_LIB
-    -DC10_API=__declspec(dllexport)` (TheRock#2733 comment by tcgu-amd);
-    (c) building the extension with ROCm's `clang-cl.exe` (works for some
-    reporters, inconsistent for others). Option (a) is the most
-    deterministic and matches the existing CI header-patch pattern.
+    -- AMD builds its Windows PyTorch with ROCm's `clang-cl.exe`, and
+    clang does not emit dllimport stubs for C++11 inheriting constructors
+    (`class C10_API ValueError : public Error { using Error::Error; };` in
+    `c10/util/Exception.h`) the way MSVC does, so clang-cl-built `c10.lib`
+    lacks the ctor that `cl.exe`-compiled extension objects import.
+    Verified locally (2026-12-18) against the exact CI wheel
+    (`torch-2.9.1+rocm7.2.1-cp312-cp312-win_amd64.whl`): `llvm-nm` on
+    `torch/lib/c10.lib` shows ONLY the copy+move `ValueError` ctors
+    (`??0ValueError@c10@@QEAA@AEBV01@@Z`, `...$$QEAV01@@Z`) while the base
+    `Error(SourceLocation, std::string)` ctor IS exported — exactly the
+    dumpbin evidence in llvm#174204. No newer Windows wheel fixes it
+    (repo.radeon.com tops out at rocm-rel-7.2.1; llvm#174204 still open).
+    **Fix applied (AMD-official, per TheRock#2733 comments by jammm and
+    TheRock's own `external-builds/pytorch/build_prod_wheels.py`):**
+    compile the extension's host units with the `clang-cl.exe` that ships
+    in `rocm_sdk_core` at `lib/llvm/bin/`, so the mangled-name ABI matches
+    the torch libs by construction. CI changes: after `vcvarsall x64`,
+    prepend `%HIP_PATH%\lib\llvm\bin` to `PATH`, set `CC=clang-cl`,
+    `CXX=clang-cl`, `DISTUTILS_USE_SDK=1`; `ninja` must be on `PATH`
+    because torch's `cpp_extension` only honours `CC`/`CXX` on the ninja
+    path (distutils ignores them otherwise — pypa/setuptools#5117). The
+    build step audits the verbose log to prove clang-cl (not `cl.exe`)
+    compiled the host `.obj` units; Gate 1 additionally asserts the pyd
+    does not import `??0ValueError@c10@@...`. `setup.py`
+    (`_windows_host_flags`) keeps `/O2 /fp:precise` for `cl.exe` and
+    appends `/clang:-ffp-contract=off` when `CXX`/`CC` is clang-cl /
+    amdclang-cl, so host-side FMA contraction stays disabled for exact
+    CPU/GPU parity (mirrors the device-side flag). Rejected alternatives:
+    patching the installed `c10/util/Exception.h` (mutates the torch
+    package; brittle across upgrades) and `-DC10_API=__declspec(dllexport)`
+    extension flags (masks the broken import lib).
 
 ## Host facts affecting later phases
 

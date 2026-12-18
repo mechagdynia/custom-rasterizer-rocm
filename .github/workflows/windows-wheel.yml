@@ -282,12 +282,23 @@ jobs:
               print("rocm_sdk import failed:", exc)
           PY
 
-      - name: Verify Windows HIP SDK toolchain (hipcc discoverable)
+      - name: Verify Windows HIP SDK toolchain (hipcc + clang-cl + ninja)
         run: |
           # rocm_sdk_devel was installed alongside torch above; verify the
           # device compiler is discoverable before attempting the build.
+          #
+          # clang-cl must be resolvable too: AMD's Windows PyTorch is itself
+          # clang-cl-built and its c10.lib is missing the C++11
+          # inheriting-constructor dllimport stubs that cl.exe expects
+          # (LNK2001 c10::ValueError::ValueError(SourceLocation, std::string);
+          # llvm/llvm-project#174204, TheRock#2733). The fix is to compile
+          # the extension's host units with ROCm's own clang-cl.exe (shipped
+          # in the core wheel at lib/llvm/bin) so the mangled-name ABI
+          # matches by construction. ninja must be on PATH because torch's
+          # cpp_extension only honours CC/CXX on the ninja path (distutils
+          # ignores them otherwise -- pypa/setuptools#5117).
           python - <<'PY'
-          import os, shutil, sys
+          import os, shutil, subprocess, sys
           ok = shutil.which("hipcc") is not None
           # rocm_sdk_devel installed via pip exposes its bin dir only after
           # "import rocm_sdk_devel" (path hooks); also accept the env roots.
@@ -309,6 +320,26 @@ jobs:
                       ok = True
                       break
           print("HIP device compiler available:", ok)
+
+          # Locate ROCm's bundled clang-cl in the core SDK tree (the wrapper
+          # prepends this dir to PATH after vcvars64).
+          import sysconfig
+          core = os.path.join(sysconfig.get_paths()["purelib"], "_rocm_sdk_core")
+          llvm_bin = os.path.join(core, "lib", "llvm", "bin")
+          clang_cl = os.path.join(llvm_bin, "clang-cl.exe")
+          print("rocm clang-cl expected at:", clang_cl)
+          if not os.path.isfile(clang_cl):
+              print("::error::clang-cl.exe missing from", llvm_bin)
+              sys.exit(1)
+          subprocess.run(["where", "clang-cl"], check=False)  # pre-PATH state
+          subprocess.run([clang_cl, "--version"], check=True)
+
+          ninja = shutil.which("ninja")
+          print("ninja on PATH:", ninja)
+          if not ninja:
+              print("::error::ninja not on PATH; torch cpp_extension would "
+                    "fall back to distutils which ignores CC/CXX")
+              sys.exit(1)
           sys.exit(0 if ok else 1)
           PY
 
@@ -408,11 +439,29 @@ jobs:
             printf 'call "%s" x64\r\n' "$VCVARS_WIN"
             echo 'if errorlevel 1 exit /b 1'
             echo 'call rocm_env.bat'
+            echo 'rem AMD'"'"'s Windows PyTorch is clang-cl-built and its c10.lib'
+            echo 'rem lacks the inheriting-constructor dllimport stubs cl.exe'
+            echo 'rem imports (llvm/llvm-project#174204, TheRock#2733: LNK2001'
+            echo 'rem c10::ValueError::ValueError(SourceLocation, std::string)).'
+            echo 'rem Compile the extension host units with ROCm'"'"'s own'
+            echo 'rem clang-cl.exe instead (AMD'"'"'s documented workaround, same'
+            echo 'rem compiler family that built torch).'
             echo 'where cl.exe || exit /b 1'
+            echo 'rem Prepend ROCm'"'"'s LLVM bin AFTER vcvars so clang-cl wins'
+            echo 'rem PATH resolution but still finds the MSVC/Windows-SDK'
+            echo 'rem toolchain stages vcvarsall set up.'
+            echo 'set "PATH=%HIP_PATH%\lib\llvm\bin;%PATH%"'
+            echo 'where clang-cl || exit /b 1'
+            echo 'where ninja || exit /b 1'
+            echo 'clang-cl --version'
             echo 'rem torch cpp_extension raises UserWarning (fatal under -W'
             echo 'rem error propagation) unless DISTUTILS_USE_SDK=1 when the'
             echo 'rem VC env is already activated (run 50211438951).'
             echo 'set DISTUTILS_USE_SDK=1'
+            echo 'rem CC/CXX are only honoured by torch cpp_extension on the'
+            echo 'rem ninja path (pypa/setuptools#5117); ninja is checked above.'
+            echo 'set CC=clang-cl'
+            echo 'set CXX=clang-cl'
             echo 'python run_build.py'
             echo 'if errorlevel 1 exit /b 1'
           } > build_wheel.bat
@@ -420,9 +469,31 @@ jobs:
 
       - name: Build win_amd64 wheel (no build isolation)
         run: |
-          cmd //c build_wheel.bat
-          BUILD_RC=$?
+          # -vvv so the verbose ninja log (compiler command lines) is
+          # captured and audited below; setup.py also echoes the selected
+          # host/device flag sets (clang-cl detection).
+          cmd //c build_wheel.bat 2>&1 | tee build_log.txt
+          BUILD_RC=${PIPESTATUS[0]}
           test $BUILD_RC -eq 0 || { echo "::error::build failed (exit $BUILD_RC)"; exit 1; }
+          # Confirm clang-cl (NOT cl.exe) compiled the C++ host units and
+          # that setup.py's clang-cl branch fired.
+          grep -E 'host flags:|device flags:' build_log.txt || true
+          if grep -q 'host flags:.*clang:-ffp-contract=off' build_log.txt; then
+            echo "OK: setup.py detected clang-cl host compiler"
+          else
+            echo "::error::setup.py did not select the clang-cl host-flag branch"
+            exit 1
+          fi
+          HOST_OBJS=$(grep -c 'clang-cl' build_log.txt || true)
+          echo "clang-cl appears $HOST_OBJS times in the build log"
+          test "$HOST_OBJS" -ge 3 || {
+            echo "::error::clang-cl not found in the verbose build log; host .obj units were likely compiled by cl.exe"
+            exit 1
+          }
+          if grep -E '(^| )cl\.exe .*grid_neighbor' build_log.txt; then
+            echo "::error::cl.exe compiled a host unit despite CC/CXX=clang-cl"
+            exit 1
+          fi
           WHEEL=$(ls dist/custom_rasterizer_rocm-*-win_amd64.whl)
           echo "Built: $WHEEL"
           python -m zipfile -l "$WHEEL" | head -20
@@ -469,6 +540,24 @@ jobs:
                   # be referenced by a release wheel
                   if dll.startswith(("vcruntime", "msvcp", "ucrtbase")):
                       failures.append(f"debug CRT dependency: {dll}")
+          # No torch/ROCm runtime DLLs may be BUNDLED inside the wheel; they
+          # are resolved from the installed torch / ROCm SDK at runtime via
+          # os.add_dll_directory (shipping copies would fork runtime state).
+          bundled = [n for n in pyd_names if n.lower().endswith(".dll")]
+          if bundled:
+              failures.append(f"bundled DLLs in wheel: {bundled}")
+          # clang-cl host-build audit: the pyd must NOT import the c10
+          # inheriting-ctor dllimport stub (??0ValueError@c10@@...) that
+          # cl.exe references but clang-cl-built c10.lib/c10.dll lack
+          # (llvm/llvm-project#174204, TheRock#2733: LNK2001).
+          imported_symbols = []
+          for entry in getattr(pe, "DIRECTORY_ENTRY_IMPORT", []):
+              for imp in entry.imports:
+                  if imp.name:
+                      imported_symbols.append(imp.name.decode("latin-1"))
+          bad_syms = [s for s in imported_symbols if "??0ValueError@c10@@" in s]
+          if bad_syms:
+              failures.append(f"pyd imports the c10 ValueError ctor stub: {bad_syms}")
           # Absolute build-machine paths must never appear in the import table
           # or (checked below) in the debug directory.
           blob = data.decode("latin-1", errors="ignore")
@@ -478,7 +567,8 @@ jobs:
           if failures:
               print("::error::" + "; ".join(failures))
               sys.exit(1)
-          print("OK: no debug CRT deps, no absolute build paths in", pyd_names[0])
+          print("OK: no debug CRT deps, no c10 ValueError ctor import, no "
+                "bundled DLLs, no absolute build paths in", pyd_names[0])
           PY
 
       # Gate 3: CPU + mocked-win32 unit tests (GPU parity tests skip by design

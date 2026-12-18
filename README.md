@@ -117,10 +117,21 @@ headers ship in `rocm-sdk-core`. The Windows CI workflow extracts the
 full devel `include/` tree and the math-library `*.lib` import libs from
 `_devel.tar` into the core tree (zero file overlap; `amdhip64.lib`
 already ships in core) before building, and `setup.py` puts every
-discovered `_rocm_sdk_*/include` dir on the include path automatically.)
+discovered `_rocm_sdk_*/include` dir on the include path automatically.
+AMD's Windows PyTorch is itself clang-cl-built and its `c10.lib` is
+missing the inherited `c10::ValueError` constructor export that MSVC
+`cl.exe` expects -- `llvm/llvm-project#174204` /
+`ROCm/TheRock#2733` -- so the extension must be compiled with ROCm's own
+`clang-cl.exe` instead: activate the VS x64 environment (vcvarsall),
+prepend the SDK's `lib\llvm\bin` to `PATH`, set `CC`/`CXX` to
+`clang-cl` with `DISTUTILS_USE_SDK=1`, and keep `ninja` on `PATH`
+(torch's `cpp_extension` only honours `CC`/`CXX` on the ninja path).)
 
 ```powershell
 $env:PYTORCH_ROCM_ARCH = "gfx1030;gfx1100;gfx1101;gfx1102;gfx1200;gfx1201"
+# Use ROCm's clang-cl as the host compiler (see note above).
+$env:PATH = "$env:HIP_PATH\lib\llvm\bin;$env:PATH"
+$env:CC = "clang-cl"; $env:CXX = "clang-cl"; $env:DISTUTILS_USE_SDK = "1"
 pip install --no-build-isolation .
 ```
 
