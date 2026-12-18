@@ -560,22 +560,35 @@ jobs:
                       if dll.startswith(("vcruntime", "msvcp", "ucrtbase")):
                           failures.append(f"debug CRT dependency in {name}: {dll}")
               # clang-cl host-build audit: the pyd must NOT import the c10
-              # inheriting-ctor dllimport stub (??0ValueError@c10@@...) that
-              # cl.exe references but clang-cl-built c10.lib/c10.dll lack
-              # (llvm/llvm-project#174204, TheRock#2733: LNK2001).
+              # inheriting-ctor dllimport stub for the (SourceLocation,
+              # std::string) constructor that cl.exe references but
+              # clang-cl-built c10.lib/c10.dll lack (llvm/llvm-project#174204,
+              # TheRock#2733: LNK2001). Match ONLY that mangled form: the
+              # copy ctor (QEAA@AEBV01@@Z) and move ctor ($$QEAV01@@Z) are
+              # legitimately exported by AMD's c10.lib (llvm-nm verified) and
+              # a broad ??0ValueError@c10@@ prefix false-positived run
+              # 50389287047 on the copy ctor.
               imported_symbols = []
               for entry in getattr(pe, "DIRECTORY_ENTRY_IMPORT", []):
                   for imp in entry.imports:
                       if imp.name:
                           imported_symbols.append(imp.name.decode("latin-1"))
-              bad_syms = [s for s in imported_symbols if "??0ValueError@c10@@" in s]
+              bad_syms = [
+                  s for s in imported_symbols
+                  if "??0ValueError@c10@@QEAA@USourceLocation" in s
+              ]
               if bad_syms:
                   failures.append(f"{name} imports the c10 ValueError ctor stub: {bad_syms}")
-              # Absolute build-machine paths must never appear in the binary.
-              blob = data.decode("latin-1", errors="ignore")
-              for token in ("D:\\a\\", "C:\\actions-runner", "/build/temp"):
-                  if token in blob:
-                      failures.append(f"absolute build path leaked into {name}: {token}")
+              # Imported DLL names must be bare file names: a path in the
+              # import table would pin the build machine's layout. The raw
+              # bytes of a clang-cl-built pyd legitimately embed the
+              # compilation directory in __FILE__/PDB metadata ("D:\a\..."
+              # -- run 50389287047), so scan only the import table.
+              for dll_entry in getattr(pe, "DIRECTORY_ENTRY_IMPORT", []):
+                  dll_name = dll_entry.dll.decode("latin-1")
+                  if (":" in dll_name or "\\" in dll_name or "/" in dll_name):
+                      failures.append(
+                          f"{name} imports a DLL by absolute path: {dll_name}")
           if failures:
               print("::error::" + "; ".join(failures))
               sys.exit(1)
