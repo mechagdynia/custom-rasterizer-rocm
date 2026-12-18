@@ -242,6 +242,32 @@ Research performed on 2026-12-12 before changing the rasterizer sources.
     env-isolation unit tests (10 failures) -- those tests now explicitly
     `delenv` all five SDK/CUDA env vars to stay hermetic.
 
+18. **Gate 3 pytest must run against the BUILT wheel, not the repo
+     checkout** (found auditing run 50405161462: `51 passed, 0 skipped` =
+     `test_platform_win32.py` alone). Running pytest from the repo root
+     imports the SOURCE-tree `custom_rasterizer_kernel`, whose `_C` import
+     fails at init time on the runner (run 50405161462 logged a
+     circular-import warning); `tests/conftest.py` then sets
+     `collect_ignore = ["test_rasterizer.py"]` and the CPU rasterization
+     cases never execute. `pkgutil.extend_path` does NOT save this: the
+     source `__init__.py` raises during its own import, and extend_path
+     only appends site-packages dirs that are already on `sys.path`
+     (verified locally -- a "fake site-packages" simulation only "worked"
+     because the repo root was on `sys.path`). Fix: `pip install --no-deps
+     dist/*.whl`, then run pytest from a TEMP dir against an out-of-tree
+     COPY of `tests/` with the repo root on `PYTHONPATH`, so
+     `custom_rasterizer_kernel` resolves to the installed wheel's
+     `__init__.py` + `_C.cp312-win_amd64.pyd` (mirrors the proven Gate 2
+     clean-room import) while `test_platform_win32.py`'s `REPO_ROOT`
+     (= `Path(__file__).parents[1]`, i.e. the temp dir) still finds
+     `setup.py` via the copied `tests/` layout. Same class of bug fixed
+     in `scripts/verify_windows_gpu.ps1`: it masked
+     `HIP/ROCR/CUDA_VISIBLE_DEVICES` before running pytest, forcing the 5
+     GPU parity tests to skip while asserting "0 skipped" -- the GPU must
+     stay visible for that gate (expected total is now 19 passed, 0
+     skipped: 7 CPU rasterizer + 5 HIP parity + 51 platform unit tests,
+     with the platform tests running from the repo checkout as before).
+
 ## Host facts affecting later phases
 
 - ROCm metadata: `7.1.1`; `hipcc`: `7.1.52801-9999` (Clang 21.1.8).

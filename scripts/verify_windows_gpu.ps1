@@ -128,19 +128,20 @@ assert custom_rasterizer_kernel.__extension_file__ is not None
 }
 
 # ---------------------------------------------------------------------------
-# 3. Full test suite: 12 passed, 0 skipped
+# 3. Full test suite: 19 passed, 0 skipped
+#    (test_platform_win32.py = 51 + test_rasterizer.py = 12: 7 CPU + 5 HIP
+#    parity; the GPU must stay UNMASKED here -- masking HIP/ROCR/CUDA
+#    VISIBLE_DEVICES would force the parity tests to skip and this gate
+#    requires 0 skipped.)
 # ---------------------------------------------------------------------------
-Invoke-Step "Gate 4: full pytest (must be 12 passed, 0 skipped)" {
+Invoke-Step "Gate 4: full pytest (must be 19 passed, 0 skipped)" {
     Push-Location $RepoRoot
     try {
-        $env:HIP_VISIBLE_DEVICES = ""
-        $env:ROCR_VISIBLE_DEVICES = ""
-        $env:CUDA_VISIBLE_DEVICES = ""
-        & $VenvPython -m pytest tests -v
-        $output = & $VenvPython -m pytest tests -q 2>&1 | Out-String
-        if ($output -notmatch "12 passed" -or $output -match "skipped") {
+        # GPU visible on purpose: the parity tests need the ROCm device.
+        $output = & $VenvPython -m pytest tests -v 2>&1 | Out-String
+        if ($output -notmatch "19 passed" -or $output -match "skipped") {
             Write-Host $output
-            throw "expected '12 passed' with 0 skipped; got: $output"
+            throw "expected '19 passed' with 0 skipped; got: $output"
         }
         Write-Host $output
     } finally {

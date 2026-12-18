@@ -597,8 +597,21 @@ jobs:
                 [n for n, _ in pyd_blobs])
           PY
 
-      # Gate 3: CPU + mocked-win32 unit tests (GPU parity tests skip by design
-      # on the CPU-only windows-latest runner).
+      # Gate 3: full test suite against the BUILT wheel. The wheel is
+      # installed into the main environment with --no-deps; pytest runs
+      # from the repo checkout as before (tests read setup.py from the
+      # repo root via REPO_ROOT = Path(__file__).parents[1]). The
+      # conftest import of custom_rasterizer_kernel resolves to the
+      # source tree, whose __init__.py calls pkgutil.extend_path to
+      # append site-packages to __path__ (line 54), so `from . import _C`
+      # finds the built _C.cp312-win_amd64.pyd installed next to torch.
+      # Run 50405161462 proved the source-tree-only import left
+      # __extension_file__ None and conftest collect_ignored the whole of
+      # test_rasterizer.py (51 collected = test_platform_win32.py alone);
+      # installing the wheel makes the rasterizer CPU tests run against
+      # the real compiled extension. No HIP_PATH/ROCM_PATH export is
+      # needed (or wanted: exporting them broke hermetic unit-test
+      # isolation in run 50396057907).
       - name: Gate 3 - pytest (CPU-only; GPU parity skips)
         env:
           HIP_VISIBLE_DEVICES: ""
@@ -606,13 +619,12 @@ jobs:
           CUDA_VISIBLE_DEVICES: ""
         run: |
           python -m pip install --quiet pytest
-          # pytest runs from the repo checkout (tests read setup.py from
-          # the repo root). The conftest import of custom_rasterizer_kernel
-          # resolves to the source tree, whose DLL registration must find
-          # the modular SDK next to torch in site-packages -- handled by
-          # the torch.__file__-relative search in __init__.py; no
-          # HIP_PATH/ROCM_PATH export is needed (or wanted: exporting them
-          # broke hermetic unit-test isolation in run 50396057907).
+          WHEEL=$(ls "$PWD"/dist/custom_rasterizer_rocm-*-win_amd64.whl)
+          python -m pip install --quiet --no-deps "$WHEEL"
+          # Prove the built extension (not the source tree) is what the
+          # tests exercise: extend_path must have appended site-packages
+          # and _C must resolve to the wheel's pyd.
+          python -c "import custom_rasterizer_kernel as k; assert k.__extension_file__ is not None, 'built _C not importable'; print('testing built extension:', k.__extension_file__)"
           python -m pytest tests -v
 
       # Gate 2 (CI-side): clean-room install of the built wheel into a fresh

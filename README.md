@@ -125,7 +125,13 @@ missing the inherited `c10::ValueError` constructor export that MSVC
 `clang-cl.exe` instead: activate the VS x64 environment (vcvarsall),
 prepend the SDK's `lib\llvm\bin` to `PATH`, set `CC`/`CXX` to
 `clang-cl` with `DISTUTILS_USE_SDK=1`, and keep `ninja` on `PATH`
-(torch's `cpp_extension` only honours `CC`/`CXX` on the ninja path).)
+(torch's `cpp_extension` only honours `CC`/`CXX` on the ninja path).
+
+Troubleshooting: the CI-built `cp312` wheels pair with the ROCm 7.2.1
+torch stack; on Windows 11 with Smart App Control enabled, unsigned
+TheRock DLLs (e.g. `amdhip64_7.dll`) can fail to load with
+`OSError: [WinError 4551]` -- turn Smart App Control off or allow the
+DLL to verify it.)
 
 ```powershell
 $env:PYTORCH_ROCM_ARCH = "gfx1030;gfx1100;gfx1101;gfx1102;gfx1200;gfx1201"
