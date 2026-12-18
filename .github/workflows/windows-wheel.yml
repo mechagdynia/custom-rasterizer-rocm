@@ -63,6 +63,15 @@ jobs:
           # requires rocm-sdk-core==7.2.1, so every transitive dep must be
           # pinned to the same repo via name@URL requirements; otherwise pip
           # queries PyPI and resolution fails.
+          #
+          # The Windows TheRock index publishes NO amdgcn device bitcode
+          # (only rocm_sdk_core/devel/libraries_custom; run 50293142693
+          # layout dump), so clang fails with "cannot find ROCm device
+          # library" (runs 50216354239/50292397190). The bitcode lives in
+          # the Linux rocm-device-libs .deb (clang's amdgcn bitcode/*.bc:
+          # hip.bc, ockl.bc, oclc_*.bc, asanrtl.bc) — extract those into
+          # the Windows devel tree under lib/llvm/lib/clang/<ver>/lib/
+          # amdgcn/bitcode, which clang probes natively.
           ROCKM_WHEEL_INDEX="https://repo.radeon.com/rocm/windows/rocm-rel-7.2.1/"
           python -m pip install \
             "${ROCKM_WHEEL_INDEX}torch-2.9.1%2Brocm7.2.1-cp312-cp312-win_amd64.whl" \
@@ -71,6 +80,58 @@ jobs:
             "rocm-sdk-core@${ROCKM_WHEEL_INDEX}rocm_sdk_core-7.2.1-py3-none-win_amd64.whl" \
             "rocm-sdk-libraries-custom@${ROCKM_WHEEL_INDEX}rocm_sdk_libraries_custom-7.2.1-py3-none-win_amd64.whl"
           python -m pip install pytest numpy opencv-python-headless Pillow pygltflib scipy pefile
+          # Fetch the Linux device-libs deb and extract the amdgcn bitcode
+          # into the Windows devel tree. The deb is a tiny (475 KB) ar
+          # archive; ubuntu runners have ar/tar/xz preinstalled.
+          DEB_URL="https://repo.radeon.com/rocm/apt/7.2.1/pool/main/r/rocm-device-libs7.2.1/rocm-device-libs7.2.1_1.0.0.70201-81~24.04_amd64.deb"
+          curl -sL "$DEB_URL" -o rocm-device-libs.deb
+          ar x rocm-device-libs.deb
+          python - <<'PY'
+          import os
+          import shutil
+          import sysconfig
+          import tarfile
+
+          # Locate the Windows devel tree (where hipcc.exe lives).
+          import rocm_sdk_devel  # noqa: F401  (import-time path hooks)
+
+          dev = os.path.join(sysconfig.get_paths()["purelib"], "_rocm_sdk_devel")
+          assert os.path.isdir(dev), dev
+
+          # Extract amdgcn bitcode from the deb's data.tar.xz. The deb
+          # stores it under opt/rocm-7.2.1/lib/llvm/lib/clang/<ver>/lib/
+          # amdgcn/bitcode; mirror that layout inside the devel tree.
+          marker = "/lib/llvm/lib/clang/"
+          src_root = None
+          with tarfile.open("data.tar.xz") as tf:
+              names = [m.name for m in tf.getmembers()
+                       if m.isfile() and marker in m.name and "/amdgcn/" in m.name]
+              assert names, "amdgcn bitcode not found in deb"
+              for m in tf.getmembers():
+                  if m.isfile() and marker in m.name and "/amdgcn/" in m.name:
+                      tf.extract(m, "devlibs", filter="data")
+          print("deb amdgcn files:", len(names))
+
+          # Merge into the devel tree: <devel>/lib/llvm/lib/clang/<ver>/lib.
+          # (Windows hipcc.exe resolves the device library relative to the
+          # HIP root's clang resource dir.)
+          n = 0
+          for dirpath, _dirnames, filenames in os.walk("devlibs"):
+              for fn in filenames:
+                  src = os.path.join(dirpath, fn)
+                  rel = src.split(marker, 1)[1]  # e.g. 22/lib/amdgcn/bitcode/x.bc
+                  dest = os.path.join(dev, "lib", "llvm", "lib", "clang", rel)
+                  os.makedirs(os.path.dirname(dest), exist_ok=True)
+                  shutil.copy2(src, dest)
+                  n += 1
+          print("copied", n, "device-lib files into", dev)
+          bc_dirs = [os.path.join(dp) for dp, dn, fns in os.walk(
+              os.path.join(dev, "lib", "llvm", "lib", "clang"))
+              if "amdgcn" in dp and "hip.bc" in fns]
+          assert bc_dirs, "hip.bc missing after extraction"
+          hipbc = os.path.join(bc_dirs[0], "hip.bc")
+          print("hip.bc present:", os.path.getsize(hipbc), "bytes at", hipbc)
+          PY
           python -c "import torch; print('torch', torch.__version__, 'HIP:', torch.version.hip)"
           python -c "import torch; assert torch.version.hip is not None, 'installed torch is NOT a ROCm build; cannot build the win_amd64 HIP wheel'"
 
@@ -106,30 +167,6 @@ jobs:
 
       - name: Write build wrapper scripts
         run: |
-          # Debug: dump the modular TheRock SDK layout so the correct HIP
-          # root / device-lib path can be identified (runs 50216354239,
-          # 50292397190: hipcc/clang cannot find ROCm device library).
-          python - <<'PY'
-          import os
-          import sysconfig
-
-          purelib = sysconfig.get_paths()["purelib"]
-          for name in sorted(os.listdir(purelib)):
-              if name.startswith(("_rocm_sdk", "rocm_sdk")):
-                  base = os.path.join(purelib, name)
-                  if not os.path.isdir(base):
-                      continue
-                  print(name)
-                  for dirpath, dirnames, filenames in os.walk(base):
-                      depth = dirpath[len(base):].count(os.sep)
-                      if depth >= 2:
-                          dirnames[:] = []
-                          print("   ", dirpath[len(base) + 1:], "/",
-                                len(filenames), "files")
-                          continue
-                      print("   ", dirpath[len(base) + 1:], "/",
-                            len(filenames), "files")
-          PY
           # windows-latest ships VS Build Tools. The hipcc.exe launcher
           # spawns the MSVC host compiler (cl.exe/link.exe), which only
           # resolves inside a VS dev shell — without this the compile fails
@@ -153,17 +190,14 @@ jobs:
           # `python -c` one-liner similarly lost its quotes through cmd, run
           # 50213473957).
           #
-          # The modular TheRock SDK splits components across sibling packages
-          # (_rocm_sdk_core, _rocm_sdk_devel, _rocm_sdk_libraries_custom) and
-          # the import-time hooks do NOT export HIP_PATH/ROCM_PATH on Windows
-          # (run 50214937819: ROCM_PATH None). Worse, pointing HIP_PATH at
-          # _rocm_sdk_core alone makes hipcc pass --rocm-path at a devel tree
-          # whose amdgcn device files were never linked in, so clang fails
-          # with "cannot find ROCm device library" (run 50216354239). The
-          # correct HIP root for building is _rocm_sdk_devel: it ships the
-          # hipcc launcher and, after `rocm-sdk init`, carries the hardlinked
-          # amdgcn device files. Discover it via rocm_sdk_devel.__file__ and
-          # verify the device library actually exists before using it.
+          # The modular TheRock SDK does NOT export HIP_PATH/ROCM_PATH on
+          # Windows (run 50214937819), and the Windows index ships no amdgcn
+          # device bitcode, so hipcc/clang cannot locate the device library
+          # on its own. The install step seeds clang's probe layout
+          # (lib/llvm/lib/clang/22/lib/amdgcn/bitcode) into the devel tree;
+          # point HIP_PATH/ROCM_PATH at that devel root so hipcc resolves
+          # its child tools and device libs, and fail fast if the bitcode
+          # is missing.
           python - <<'PY'
           import os
 
@@ -176,6 +210,15 @@ jobs:
               pass
 
           def has_device_lib(d):
+              # The install step seeds clang's probe layout
+              # (lib/llvm/lib/clang/<ver>/lib/amdgcn/bitcode/hip.bc) into
+              # the devel tree; accept any clang version dir.
+              base = os.path.join(d, "lib", "llvm", "lib", "clang")
+              if os.path.isdir(base):
+                  for ver in os.listdir(base):
+                    if os.path.isfile(os.path.join(
+                            base, ver, "lib", "amdgcn", "bitcode", "hip.bc")):
+                        return True
               for cand in (
                   os.path.join(d, "lib", "llvm", "amdgcn"),
                   os.path.join(d, "amdgcn"),
@@ -184,21 +227,14 @@ jobs:
                       return True
               return False
 
-          if root and not has_device_lib(root):
-              # Device files are hardlinked into the devel tree by
-              # `rocm-sdk init`; force it so a fresh env is usable.
-              import subprocess
-              import sys
-
-              print("Running rocm-sdk init to link device files...")
-              subprocess.call([sys.executable, "-m", "rocm_sdk", "init"])
           if root and has_device_lib(root):
               os.environ["HIP_PATH"] = root
               os.environ["ROCM_PATH"] = root
               print("HIP/ROCM root:", root, "(device libs OK)")
           else:
-              print("::warning::no ROCm devel root with device libs found; "
-                    "hipcc may fail to locate the device library")
+              print("::error::no ROCm devel root with device libs found; "
+                    "hipcc will fail to locate the device library")
+              raise SystemExit(1)
 
           wrapper = (
               "import os, subprocess, sys\n"
