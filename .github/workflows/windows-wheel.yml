@@ -104,28 +104,22 @@ jobs:
           # stores it under opt/rocm-7.2.1/lib/llvm/lib/clang/<ver>/lib/
           # amdgcn/bitcode; mirror that layout inside the core tree.
           marker = "/lib/llvm/lib/clang/"
-          src_root = None
           with tarfile.open("data.tar.xz") as tf:
-              names = [m.name for m in tf.getmembers()
-                       if m.isfile() and marker in m.name and "/amdgcn/" in m.name]
-              assert names, "amdgcn bitcode not found in deb"
-              for m in tf.getmembers():
-                  if m.isfile() and marker in m.name and "/amdgcn/" in m.name:
-                      tf.extract(m, "devlibs", filter="data")
-          print("deb amdgcn files:", len(names))
-
-          # Merge into the devel tree: <devel>/lib/llvm/lib/clang/<ver>/lib.
-          # (Windows hipcc.exe resolves the device library relative to the
-          # HIP root's clang resource dir.)
-          n = 0
-          for dirpath, _dirnames, filenames in os.walk("devlibs"):
-              for fn in filenames:
-                  src = os.path.join(dirpath, fn)
-                  rel = src.split(marker, 1)[1]  # e.g. 22/lib/amdgcn/bitcode/x.bc
+              members = [m for m in tf.getmembers()
+                         if m.isfile() and marker in m.name and "/amdgcn/" in m.name]
+              assert members, "amdgcn bitcode not found in deb"
+              print("deb amdgcn files:", len(members))
+              # Extract and copy in one pass: use tar member name (not filesystem
+              # path) to find the relative path after the marker.
+              for m in members:
+                  rel = m.name.split(marker, 1)[1]  # e.g. 22/lib/amdgcn/bitcode/x.bc
                   dest = os.path.join(dev, "lib", "llvm", "lib", "clang", rel)
                   os.makedirs(os.path.dirname(dest), exist_ok=True)
-                  shutil.copy2(src, dest)
-                  n += 1
+                  # Extract to a temp file, then copy to final destination.
+                  with tf.extractfile(m) as src:
+                      with open(dest, "wb") as dst:
+                          shutil.copyfileobj(src, dst)
+              n = len(members)
           print("copied", n, "device-lib files into", dev)
           bc_dirs = [os.path.join(dp) for dp, dn, fns in os.walk(
               os.path.join(dev, "lib", "llvm", "lib", "clang"))
