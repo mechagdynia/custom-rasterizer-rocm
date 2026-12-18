@@ -72,6 +72,22 @@ jobs:
           rm -f dump_env.bat
           grep -q '^PATH=' msvc_env.txt || { echo "::error::no PATH in captured env"; exit 1; }
           echo "captured $(wc -l < msvc_env.txt) environment variables"
+          # Emit a shell-safe env file: values are single-quoted (with embedded
+          # single quotes escaped) so paths containing parentheses, spaces or
+          # semicolons survive the export. The build step sources this file
+          # directly — do NOT process-substitute raw KEY=VALUE lines, that
+          # breaks on unquoted '(' (run 50208018827).
+          python - <<'PY'
+          with open("msvc_env.txt", encoding="utf-8") as f, \
+               open("msvc_env.sh", "w", encoding="utf-8", newline="\n") as out:
+              for line in f:
+                  line = line.rstrip("\n")
+                  if "=" not in line:
+                      continue
+                  key, _, value = line.partition("=")
+                  out.write("export %s='%s'\n" % (key, value.replace("'", "'\\''")))
+          PY
+          test -s msvc_env.sh || { echo "::error::failed to emit msvc_env.sh"; exit 1; }
 
       - name: Install ROCm PyTorch + HIP SDK (Windows, TheRock)
         run: |
@@ -132,9 +148,8 @@ jobs:
           # Re-enter the MSVC dev shell captured in the setup step so
           # hipcc.exe can spawn cl.exe/link.exe (CreateProcess needs them
           # on PATH; torch's cpp_extension only warns when cl is missing).
-          set -a
-          source <(sed 's/^/export /' msvc_env.txt)
-          set +a
+          # msvc_env.sh contains shell-safe single-quoted export lines.
+          source msvc_env.sh
           where cl.exe >/dev/null || { echo "::error::cl.exe still not on PATH after vcvarsall"; exit 1; }
           python -m build --wheel --no-isolation --outdir dist/
           WHEEL=$(ls dist/custom_rasterizer_rocm-*-win_amd64.whl)
@@ -211,7 +226,10 @@ jobs:
       - name: Gate 2 - clean-room install and import
         run: |
           WHEEL=$(ls "$PWD"/dist/custom_rasterizer_rocm-*-win_amd64.whl)
-          python -m venv cleanroom
+          # --system-site-packages so the clean-room venv sees the ROCm torch
+          # installed in the main environment; the wheel itself installs from
+          # the local file only (--no-index), i.e. no build tools are used.
+          python -m venv --system-site-packages cleanroom
           ./cleanroom/Scripts/python.exe -m pip install --quiet --upgrade pip
           ./cleanroom/Scripts/python.exe -m pip install --no-index "$WHEEL" \
             --find-links . 2>/dev/null || \
