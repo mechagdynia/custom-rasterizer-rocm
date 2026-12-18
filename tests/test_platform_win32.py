@@ -124,6 +124,7 @@ class TestWindowsHipSdkDirs:
         monkeypatch.setenv("ROCM_PATH", "/nonexistent")
         dirs = setup_mod._windows_hip_sdk_dirs()
         assert dirs["include"] == hip_root / "include"
+        assert dirs["include_all"] == [hip_root / "include"]
         assert dirs["lib"] == hip_root / "lib"
         assert dirs["bin"] == hip_root / "bin"
 
@@ -139,6 +140,65 @@ class TestWindowsHipSdkDirs:
         for env_var in ("HIP_PATH", "ROCM_PATH", "ROCM_HOME"):
             monkeypatch.delenv(env_var, raising=False)
         assert setup_mod._windows_hip_sdk_dirs() == {}
+
+    def test_env_roots_contribute_all_include_dirs(self, monkeypatch, tmp_path):
+        # torch's headeronly/util/complex.h needs <thrust/complex.h>
+        # (rocThrust ships in _rocm_sdk_devel/include) while the HIP
+        # runtime headers live in _rocm_sdk_core/include: EVERY env root
+        # with an include dir must be discovered, not just the first.
+        core = tmp_path / "core"
+        devel = tmp_path / "devel"
+        (core / "include").mkdir(parents=True)
+        (devel / "include").mkdir(parents=True)
+        (core / "bin").mkdir(parents=True)
+        monkeypatch.setenv("HIP_PATH", str(core))
+        monkeypatch.setenv("ROCM_PATH", str(devel))
+        dirs = setup_mod._windows_hip_sdk_dirs()
+        assert dirs["include_all"] == [core / "include", devel / "include"]
+        assert dirs["include"] == core / "include"
+        assert dirs["bin"] == core / "bin"
+
+    def test_env_root_with_only_bin_falls_back_to_modular_sdk(
+        self, monkeypatch, tmp_path
+    ):
+        # HIP_PATH pointing at a bin-only root must NOT suppress the
+        # modular-SDK include fallback (the old loop broke out on any
+        # found dir).
+        hip_root = tmp_path / "hip-bin-only"
+        (hip_root / "bin").mkdir(parents=True)
+        purelib = tmp_path / "purelib"
+        (purelib / "_rocm_sdk_core" / "include").mkdir(parents=True)
+        monkeypatch.setenv("HIP_PATH", str(hip_root))
+        monkeypatch.delenv("ROCM_PATH", raising=False)
+        monkeypatch.delenv("ROCM_HOME", raising=False)
+        monkeypatch.setattr(
+            setup_mod.sysconfig, "get_paths", lambda: {"purelib": str(purelib)}
+        )
+        dirs = setup_mod._windows_hip_sdk_dirs()
+        assert dirs["bin"] == hip_root / "bin"
+        assert dirs["include_all"] == [purelib / "_rocm_sdk_core" / "include"]
+
+    def test_modular_sdk_fallback_collects_all_include_dirs(
+        self, monkeypatch, tmp_path
+    ):
+        # Wheel-only install (no env roots): _rocm_sdk_devel and
+        # _rocm_sdk_core both ship include dirs; both must be returned.
+        purelib = tmp_path
+        for module in ("_rocm_sdk_devel", "_rocm_sdk_core"):
+            (purelib / module / "include").mkdir(parents=True)
+        (purelib / "_rocm_sdk_core" / "bin").mkdir(parents=True)
+        for env_var in ("HIP_PATH", "ROCM_PATH", "ROCM_HOME"):
+            monkeypatch.delenv(env_var, raising=False)
+        monkeypatch.setattr(
+            setup_mod.sysconfig, "get_paths", lambda: {"purelib": str(purelib)}
+        )
+        dirs = setup_mod._windows_hip_sdk_dirs()
+        assert dirs["include_all"] == [
+            purelib / "_rocm_sdk_devel" / "include",
+            purelib / "_rocm_sdk_core" / "include",
+        ]
+        assert dirs["include"] == purelib / "_rocm_sdk_devel" / "include"
+        assert dirs["bin"] == purelib / "_rocm_sdk_core" / "bin"
 
 
 class TestSafeCudaLibraryPaths:

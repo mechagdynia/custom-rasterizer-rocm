@@ -108,6 +108,31 @@ Research performed on 2026-12-12 before changing the rasterizer sources.
   Rasterization edge rules can make shared-edge pixels ambiguous, so tests must
   avoid treating a valid tie as a kernel failure.
 
+## Windows/TheRock build findings (Gate 5, verified against CI + wheel contents)
+
+12. **The ROCm 7.2.1 Windows wheels split headers across module wheels.**
+    Verified by inspecting the `repo.radeon.com/rocm/windows/rocm-rel-7.2.1/`
+    wheels directly (2026-12-18): `rocm_sdk_core-7.2.1-py3-none-win_amd64.whl`
+    ships the HIP runtime headers (`_rocm_sdk_core/include/hip/...`) and the
+    clang resource headers, but NO `thrust/`; `rocm_sdk_devel-7.2.1` is a
+    stub whose payload is `_devel.tar`, which contains
+    `_rocm_sdk_devel/include/thrust/complex.h` (rocThrust, 965 entries);
+    `rocm_sdk_libraries_custom` ships only runtime DLLs. torch's
+    `headeronly/util/complex.h` does `#include <thrust/complex.h>` whenever
+    `__HIPCC__` is defined, so the win_amd64 build needs ALL modular SDK
+    `include` dirs on the include path, not just `HIP_PATH/include`.
+13. **MSVC 14.4x+ conflicts with ROCm 7.2.1 clang HIP math headers.** The
+    windows-latest toolchain (VS 18 Enterprise, MSVC 14.52.37025) exposes the
+    C99 comparison predicates (`isgreater`, `isless`, ...) as host+device
+    constexpr builtins; ROCm's `__clang_cuda_math_forward_declares.h` and
+    `__clang_hip_cmath.h` unconditionally re-declare them `__device__`-only,
+    and clang rejects overloading a host `__device__` builtin. The CI install
+    step guards those declarations/definitions/re-exports with
+    `#if !defined(_MSC_VER)` before building (same approach as
+    [gufo-org/gufo#775](https://github.com/gufo-org/gufo/pull/775)). The
+    device bitcode itself is also absent from the Windows index and is seeded
+    from the Linux `rocm-device-libs` .deb (clang amdgcn `*.bc` incl. hip.bc).
+
 ## Host facts affecting later phases
 
 - ROCm metadata: `7.1.1`; `hipcc`: `7.1.52801-9999` (Clang 21.1.8).

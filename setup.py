@@ -244,6 +244,13 @@ def _windows_hip_sdk_dirs() -> dict[str, Path]:
     modular SDK module wheels installed next to site-packages
     (``_rocm_sdk_devel``/``_rocm_sdk_core``/``_rocm_sdk_libraries``), so a
     wheel-only install (no system HIP SDK) can still find headers/libs.
+
+    ``include`` collects include dirs from ALL discovered roots (not just
+    the first that has one): torch's ``headeronly/util/complex.h`` does
+    ``#include <thrust/complex.h>`` for HIP builds and rocThrust ships in
+    ``_rocm_sdk_devel/include`` while the HIP runtime headers ship in
+    ``_rocm_sdk_core/include`` -- neither root alone is sufficient.
+    ``lib``/``bin`` keep the first-root-wins behaviour.
     """
     roots: list[Path] = []
     for env_var in ("HIP_PATH", "ROCM_PATH", "ROCM_HOME"):
@@ -251,20 +258,36 @@ def _windows_hip_sdk_dirs() -> dict[str, Path]:
         if raw:
             roots.append(Path(raw))
     found: dict[str, Path] = {}
+    includes: list[Path] = []
     for root in roots:
         for name in ("include", "lib", "bin"):
             candidate = root / name
             if candidate.is_dir():
-                found.setdefault(name, candidate)
-        if found:
-            break
-    if not found:
+                if name == "include":
+                    includes.append(candidate)
+                else:
+                    found.setdefault(name, candidate)
+    if not includes:
+        # No env root provided an include dir at all: fall back to the
+        # modular SDK module wheels next to site-packages.
         purelib = Path(sysconfig.get_paths()["purelib"])
         for module in ("_rocm_sdk_devel", "_rocm_sdk_core", "_rocm_sdk_libraries"):
             for name in ("include", "lib", "bin"):
                 candidate = purelib / module / name
-                if candidate.is_dir():
+                if not candidate.is_dir():
+                    continue
+                if name == "include":
+                    includes.append(candidate)
+                else:
                     found.setdefault(name, candidate)
+    if includes:
+        # De-duplicate while preserving discovery order.
+        seen: list[Path] = []
+        for path in includes:
+            if path not in seen:
+                seen.append(path)
+        found["include"] = seen[0]
+        found["include_all"] = seen  # type: ignore[assignment]
     return found
 
 
@@ -495,14 +518,27 @@ def _build_extension():
             ]
             library_dirs = [
                 str(path)
-                for path in (*hip_dirs.values(), *cuda_dirs.values(), *sdk_lib_dirs)
+                for path in (
+                    *(value for key, value in hip_dirs.items()
+                      if key != "include_all"),
+                    *cuda_dirs.values(),
+                    *sdk_lib_dirs,
+                )
             ]
             extension_kwargs = {
                 "library_dirs": [*library_dirs, *_safe_cuda_library_paths(library_paths)],
                 "libraries": ["amdhip64", "c10_hip", "torch_hip"],
             }
+            # ALL discovered HIP include roots go onto the include path:
+            # torch's headeronly/util/complex.h pulls in <thrust/complex.h>
+            # (rocThrust, shipped by _rocm_sdk_devel/include) while the HIP
+            # runtime headers live in _rocm_sdk_core/include.
+            hip_includes = [
+                str(path)
+                for path in hip_dirs.get("include_all", [])
+            ] or ([str(hip_dirs["include"])] if "include" in hip_dirs else [])
             backend_include_dirs = [
-                str(hip_dirs["include"]) if "include" in hip_dirs else "",
+                *hip_includes,
                 str(cuda_dirs["include"]) if "include" in cuda_dirs else "",
             ]
             backend_include_dirs = [entry for entry in backend_include_dirs if entry]

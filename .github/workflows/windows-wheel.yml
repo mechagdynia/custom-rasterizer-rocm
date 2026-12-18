@@ -186,6 +186,44 @@ jobs:
           python -c "import torch; print('torch', torch.__version__, 'HIP:', torch.version.hip)"
           python -c "import torch; assert torch.version.hip is not None, 'installed torch is NOT a ROCm build; cannot build the win_amd64 HIP wheel'"
 
+      - name: Diagnostic - locate thrust/complex.h and SDK include roots
+        run: |
+          # torch's headeronly/util/complex.h does `#include <thrust/complex.h>`
+          # for HIP builds. torch/include/torch/../thrust is NOT shipped by the
+          # AMD ROCm Windows wheels, so this diagnostic records where the
+          # header actually lives (or that it is absent) before the build.
+          python - <<'PY'
+          import os
+          import sysconfig
+
+          purelib = sysconfig.get_paths()["purelib"]
+          sdk_roots = sorted(
+              name for name in os.listdir(purelib) if name.startswith("_rocm_sdk")
+          )
+          print("site-packages _rocm_sdk* dirs:", sdk_roots)
+          for root in sdk_roots:
+              base = os.path.join(purelib, root)
+              entries = sorted(os.listdir(base))
+              print(f"  {root}: {entries}")
+
+          for env_var in ("HIP_PATH", "ROCM_PATH", "ROCM_HOME"):
+              print(f"{env_var}={os.environ.get(env_var)}")
+
+          hits = []
+          for root in (os.path.join(purelib, name) for name in sdk_roots):
+              for dirpath, dirnames, filenames in os.walk(root):
+                  if "complex.h" in filenames and "thrust" in dirpath.replace("\\", "/").split("/"):
+                      hits.append(os.path.join(dirpath, "complex.h"))
+          print("thrust/complex.h hits under site-packages _rocm_sdk*:", hits or "NONE")
+
+          # rocm_sdk CLI helper output (documented TheRock entry point)
+          try:
+              from rocm_sdk import _main  # noqa: F401
+              print("rocm_sdk module importable")
+          except Exception as exc:  # pragma: no cover - diagnostic only
+              print("rocm_sdk import failed:", exc)
+          PY
+
       - name: Verify Windows HIP SDK toolchain (hipcc discoverable)
         run: |
           # rocm_sdk_devel was installed alongside torch above; verify the
