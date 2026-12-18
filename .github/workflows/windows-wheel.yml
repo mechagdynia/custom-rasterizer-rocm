@@ -182,6 +182,43 @@ jobs:
                   open(cmath_h, "w", encoding="utf-8", newline="\n").write(t)
           print("MSVC cmath guard patches applied:", patched)
           assert patched >= 30, f"expected >=30 guard patches, applied {patched}"
+
+          # rocm_sdk_devel ships as a stub wheel whose entire payload is a
+          # 1.2 GB _devel.tar; pip never extracts it, so
+          # _rocm_sdk_devel\include\thrust\complex.h (rocThrust, required by
+          # torch's headeronly/util/complex.h for HIP builds) is absent from
+          # the runner (diagnostic in run 50309730354). Extract the devel
+          # include subtrees that hipcc/torch actually pull in (thrust,
+          # rocprim/hipcub transitives, half, rocm-core) into the core
+          # include tree, because that is the HIP_PATH/ROCM_PATH root the
+          # build wrapper exports -- the extracted headers are then found
+          # via -I<HIP_PATH>/include without further setup.py changes.
+          # The devel tar's include tree has no overlap with the core
+          # headers (core ships CL/, amd_comgr/, hip/ only).
+          import rocm_sdk_devel  # noqa: F401  (import-time path hooks)
+
+          devel_pkg = os.path.join(sysconfig.get_paths()["purelib"], "rocm_sdk_devel")
+          tar_path = os.path.join(devel_pkg, "_devel.tar")
+          assert os.path.isfile(tar_path), tar_path
+          wanted = {"thrust", "rocprim", "hipcub", "half", "rocm-core"}
+          prefix = "_rocm_sdk_devel/include/"
+          n_headers = 0
+          with tarfile.open(tar_path) as tar:
+              for m in tar:
+                  if not m.isfile() or not m.name.startswith(prefix):
+                      continue
+                  rel = m.name[len(prefix):]
+                  if rel.split("/", 1)[0] not in wanted:
+                      continue
+                  dest = os.path.join(dev, "include", rel)
+                  os.makedirs(os.path.dirname(dest), exist_ok=True)
+                  with tar.extractfile(m) as src, open(dest, "wb") as dst:
+                      shutil.copyfileobj(src, dst)
+                  n_headers += 1
+          thrust_cm = os.path.join(dev, "include", "thrust", "complex.h")
+          assert os.path.isfile(thrust_cm), thrust_cm
+          print("extracted devel header files into core include tree:", n_headers)
+          print("thrust/complex.h:", os.path.getsize(thrust_cm), "bytes at", thrust_cm)
           PY
           python -c "import torch; print('torch', torch.__version__, 'HIP:', torch.version.hip)"
           python -c "import torch; assert torch.version.hip is not None, 'installed torch is NOT a ROCm build; cannot build the win_amd64 HIP wheel'"

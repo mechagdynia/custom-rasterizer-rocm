@@ -110,17 +110,28 @@ Research performed on 2026-12-12 before changing the rasterizer sources.
 
 ## Windows/TheRock build findings (Gate 5, verified against CI + wheel contents)
 
-12. **The ROCm 7.2.1 Windows wheels split headers across module wheels.**
-    Verified by inspecting the `repo.radeon.com/rocm/windows/rocm-rel-7.2.1/`
-    wheels directly (2026-12-18): `rocm_sdk_core-7.2.1-py3-none-win_amd64.whl`
-    ships the HIP runtime headers (`_rocm_sdk_core/include/hip/...`) and the
-    clang resource headers, but NO `thrust/`; `rocm_sdk_devel-7.2.1` is a
-    stub whose payload is `_devel.tar`, which contains
-    `_rocm_sdk_devel/include/thrust/complex.h` (rocThrust, 965 entries);
+12. **The ROCm 7.2.1 Windows wheels split headers across module wheels, and
+    pip never extracts the devel payload.** Verified by inspecting the
+    `repo.radeon.com/rocm/windows/rocm-rel-7.2.1/` wheels directly
+    (2026-12-18): `rocm_sdk_core-7.2.1-py3-none-win_amd64.whl` ships the HIP
+    runtime headers (`_rocm_sdk_core/include/` with `CL/`, `amd_comgr/`,
+    `hip/`) and the clang resource headers, but NO `thrust/`;
+    `rocm_sdk_devel-7.2.1` is an 8-entry stub whose entire payload is a
+    1.2 GB `_devel.tar` containing `_rocm_sdk_devel/include/...` (1719 files:
+    `thrust/` (rocThrust incl. `complex.h`), `hipcub/`, `rocprim/`, `half/`,
+    plus library headers) -- pip installs only the Python stub, so no
+    `_rocm_sdk_devel` directory ever appears on the runner (confirmed by the
+    CI diagnostic step: `_rocm_sdk* dirs: ['_rocm_sdk_core',
+    '_rocm_sdk_libraries_custom']`, thrust hits NONE);
     `rocm_sdk_libraries_custom` ships only runtime DLLs. torch's
     `headeronly/util/complex.h` does `#include <thrust/complex.h>` whenever
-    `__HIPCC__` is defined, so the win_amd64 build needs ALL modular SDK
-    `include` dirs on the include path, not just `HIP_PATH/include`.
+    `__HIPCC__` is defined. The CI install step therefore extracts the
+    `thrust`/`rocprim`/`hipcub`/`half`/`rocm-core` include subtrees from
+    `_devel.tar` into `_rocm_sdk_core/include/` (the HIP_PATH/ROCM_PATH root
+    the build wrapper exports; the devel include tree has zero filename
+    overlap with core's), so the headers are found via `-I<HIP_PATH>/include`.
+    `setup.py` additionally puts every discovered `_rocm_sdk_*/include` dir
+    on the include path, not just `HIP_PATH/include`.
 13. **MSVC 14.4x+ conflicts with ROCm 7.2.1 clang HIP math headers.** The
     windows-latest toolchain (VS 18 Enterprise, MSVC 14.52.37025) exposes the
     C99 comparison predicates (`isgreater`, `isless`, ...) as host+device
