@@ -110,13 +110,14 @@ pip install --no-build-isolation .
 On Windows, install the HIP SDK for Windows (or the TheRock
 `rocm-sdk-devel` wheel) plus a ROCm-enabled PyTorch build, then:
 (Note: with the ROCm 7.2.1 TheRock Windows wheels the headers are split
-across module wheels -- `thrust/complex.h` (required by torch's HIP
-headers) ships inside `rocm-sdk-devel`'s `_devel.tar` payload, which pip
-never extracts, while the HIP runtime headers ship in `rocm-sdk-core`.
-The Windows CI workflow extracts the `thrust`/`rocprim`/`hipcub`/`half`
-include subtrees from `_devel.tar` into the core tree's `include/`
-before building, and `setup.py` puts every discovered `_rocm_sdk_*/include`
-dir on the include path automatically.)
+across module wheels -- torch's HIP headers chain into `thrust/complex.h`
+and `hipsparse/hipsparse.h`, which ship inside `rocm-sdk-devel`'s
+`_devel.tar` payload that pip never extracts, while the HIP runtime
+headers ship in `rocm-sdk-core`. The Windows CI workflow extracts the
+full devel `include/` tree and the math-library `*.lib` import libs from
+`_devel.tar` into the core tree (zero file overlap; `amdhip64.lib`
+already ships in core) before building, and `setup.py` puts every
+discovered `_rocm_sdk_*/include` dir on the include path automatically.)
 
 ```powershell
 $env:PYTORCH_ROCM_ARCH = "gfx1030;gfx1100;gfx1101;gfx1102;gfx1200;gfx1201"

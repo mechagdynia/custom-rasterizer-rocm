@@ -113,35 +113,49 @@ Research performed on 2026-12-12 before changing the rasterizer sources.
 12. **The ROCm 7.2.1 Windows wheels split headers across module wheels, and
     pip never extracts the devel payload.** Verified by inspecting the
     `repo.radeon.com/rocm/windows/rocm-rel-7.2.1/` wheels directly
-    (2026-12-18): `rocm_sdk_core-7.2.1-py3-none-win_amd64.whl` ships the HIP
-    runtime headers (`_rocm_sdk_core/include/` with `CL/`, `amd_comgr/`,
-    `hip/`) and the clang resource headers, but NO `thrust/`;
-    `rocm_sdk_devel-7.2.1` is an 8-entry stub whose entire payload is a
-    1.2 GB `_devel.tar` containing `_rocm_sdk_devel/include/...` (1719 files:
-    `thrust/` (rocThrust incl. `complex.h`), `hipcub/`, `rocprim/`, `half/`,
-    plus library headers) -- pip installs only the Python stub, so no
-    `_rocm_sdk_devel` directory ever appears on the runner (confirmed by the
-    CI diagnostic step: `_rocm_sdk* dirs: ['_rocm_sdk_core',
+    (2026-12-18, re-confirmed): `rocm_sdk_core-7.2.1-py3-none-win_amd64.whl`
+    ships the HIP runtime headers (`_rocm_sdk_core/include/` with `CL/`,
+    `amd_comgr/`, `hip/`; 95 files) and the clang resource headers, but NO
+    `thrust/`; `rocm_sdk_devel-7.2.1` is an 8-entry stub whose entire
+    payload is a 1.2 GB `_devel.tar` containing `_rocm_sdk_devel/include/`
+    (1721 files: `thrust/` (rocThrust incl. `complex.h`), `hipcub/`,
+    `rocprim/`, `half/`, `hipsparse/`, `rocblas/`, `miopen/`, ...) and
+    `_rocm_sdk_devel/lib/` (3981 files, incl. 209 top-level+llvm `*.lib`
+    import libs) -- pip installs only the Python stub, so no
+    `_rocm_sdk_devel` directory ever appears on the runner (confirmed by
+    the CI diagnostic step: `_rocm_sdk* dirs: ['_rocm_sdk_core',
     '_rocm_sdk_libraries_custom']`, thrust hits NONE);
     `rocm_sdk_libraries_custom` ships only runtime DLLs. torch's
-    `headeronly/util/complex.h` does `#include <thrust/complex.h>` whenever
-    `__HIPCC__` is defined. The CI install step therefore extracts the
-    `thrust`/`rocprim`/`hipcub`/`half`/`rocm-core` include subtrees from
-    `_devel.tar` into `_rocm_sdk_core/include/` (the HIP_PATH/ROCM_PATH root
-    the build wrapper exports; the devel include tree has zero filename
-    overlap with core's), so the headers are found via `-I<HIP_PATH>/include`.
-    `setup.py` additionally puts every discovered `_rocm_sdk_*/include` dir
-    on the include path, not just `HIP_PATH/include`.
+    `headeronly/util/complex.h` does `#include <thrust/complex.h>` and
+    `ATen/hip/HIPContextLight.h` does `#include <hipsparse/hipsparse.h>`
+    for HIP builds. **Exact overlap audit (devel vs core, wheel-level):**
+    ZERO path overlap for both `include/` and top-level `lib/*.lib`; the
+    runtime import lib `amdhip64.lib` (what torch's `CUDAExtension` links
+    on ROCm, plus `c10_hip`/`torch_hip` from torch itself) already ships in
+    the CORE wheel's `lib/` -- the devel tar has no `amdhip64.lib` and only
+    needs to supply math-library import libs (`hipsparse.lib`, `rocblas.lib`
+    etc., 13 top-level) plus the headers. The CI install step therefore
+    extracts the FULL `_rocm_sdk_devel/include/` tree (never overwriting
+    existing core files) plus the top-level `_rocm_sdk_devel/lib/*.lib`
+    (skipping `llvm/**`) into `_rocm_sdk_core/` -- the HIP_PATH/ROCM_PATH
+    root the build wrapper exports -- so headers resolve via
+    `-I<HIP_PATH>/include` and the linker via `-L<HIP_PATH>/lib` without
+    further setup.py changes. `setup.py` additionally puts every discovered
+    `_rocm_sdk_*/include` dir on the include path, not just
+    `HIP_PATH/include`. The `rocm_sdk` CLI's official unpack (`rocm-sdk
+    init`) would extract the whole 1.2 GB tar (bin/cmake/libexec/share
+    included, multi-GB) and is unnecessary here.
 13. **The include-wall is iterative: torch's ATen HIP headers chain into
     library headers too.** After `thrust/complex.h` was resolved (run
     50312139670: compile advanced past `torch/headeronly/util/complex.h`),
     the build failed at `torch/include/ATen/hip/HIPContextLight.h:9`:
     `fatal error: 'hipsparse/hipsparse.h' file not found` -- the same
     unextracted `_devel.tar` problem, next include subtree (`hipsparse/`,
-    `hipblas/`, `rocsparse/`, etc. all ship in the tar). The permanent fix
-    is to extract the FULL `_rocm_sdk_devel/include/` tree (1719 files,
-    zero overlap with core's `CL/`, `amd_comgr/`, `hip/`) instead of the
-    five selected subtrees.
+    `hipblas/`, `rocsparse/`, etc. all ship in the tar). Fixed by extracting
+    the FULL `_rocm_sdk_devel/include/` tree (1721 files, verified zero path
+    overlap with core's `CL/`, `amd_comgr/`, `hip/`) plus the top-level
+    math-library import libs from `_rocm_sdk_devel/lib/` (13 `*.lib`;
+    `llvm/**` skipped) into `_rocm_sdk_core/`.
 14. **MSVC 14.4x+ conflicts with ROCm 7.2.1 clang HIP math headers.** The
     windows-latest toolchain (VS 18 Enterprise, MSVC 14.52.37025) exposes the
     C99 comparison predicates (`isgreater`, `isless`, ...) as host+device

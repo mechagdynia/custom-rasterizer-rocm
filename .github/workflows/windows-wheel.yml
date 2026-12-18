@@ -184,41 +184,64 @@ jobs:
           assert patched >= 30, f"expected >=30 guard patches, applied {patched}"
 
           # rocm_sdk_devel ships as a stub wheel whose entire payload is a
-          # 1.2 GB _devel.tar; pip never extracts it, so
-          # _rocm_sdk_devel\include\thrust\complex.h (rocThrust, required by
-          # torch's headeronly/util/complex.h for HIP builds) is absent from
-          # the runner (diagnostic in run 50309730354). Extract the devel
-          # include subtrees that hipcc/torch actually pull in (thrust,
-          # rocprim/hipcub transitives, half, rocm-core) into the core
-          # include tree, because that is the HIP_PATH/ROCM_PATH root the
-          # build wrapper exports -- the extracted headers are then found
-          # via -I<HIP_PATH>/include without further setup.py changes.
-          # The devel tar's include tree has no overlap with the core
-          # headers (core ships CL/, amd_comgr/, hip/ only).
+          # 1.2 GB _devel.tar; pip never extracts it, so the devel headers
+          # torch's HIP build chains into (thrust/complex.h via
+          # torch/headeronly/util/complex.h; hipsparse/hipsparse.h via
+          # ATen/hip/HIPContextLight.h -- run 50312139670) and the
+          # math-library import libs are absent from the runner (the CI
+          # diagnostic in run 50309730354 showed no _rocm_sdk_devel dir at
+          # all). Extract the FULL include tree plus the top-level
+          # math-library *.lib import libs into the core tree, because that
+          # is the HIP_PATH/ROCM_PATH root the build wrapper exports -- the
+          # headers then resolve via -I<HIP_PATH>/include and the linker
+          # via -L<HIP_PATH>/lib without further setup.py changes.
+          # Verified against the real wheels (2026-12-18): the devel include
+          # tree (1721 files) and top-level lib/*.lib (13 files) have ZERO
+          # path overlap with the core tree; amdhip64.lib already ships in
+          # the core wheel. llvm/** libs and bin/cmake/share are skipped
+          # (multi-GB and not needed by the extension link).
           import rocm_sdk_devel  # noqa: F401  (import-time path hooks)
 
           devel_pkg = os.path.join(sysconfig.get_paths()["purelib"], "rocm_sdk_devel")
           tar_path = os.path.join(devel_pkg, "_devel.tar")
           assert os.path.isfile(tar_path), tar_path
-          wanted = {"thrust", "rocprim", "hipcub", "half", "rocm-core"}
-          prefix = "_rocm_sdk_devel/include/"
+          inc_prefix = "_rocm_sdk_devel/include/"
+          lib_prefix = "_rocm_sdk_devel/lib/"
           n_headers = 0
+          n_libs = 0
           with tarfile.open(tar_path) as tar:
               for m in tar:
-                  if not m.isfile() or not m.name.startswith(prefix):
+                  if not m.isfile():
                       continue
-                  rel = m.name[len(prefix):]
-                  if rel.split("/", 1)[0] not in wanted:
-                      continue
-                  dest = os.path.join(dev, "include", rel)
-                  os.makedirs(os.path.dirname(dest), exist_ok=True)
-                  with tar.extractfile(m) as src, open(dest, "wb") as dst:
-                      shutil.copyfileobj(src, dst)
-                  n_headers += 1
+                  if m.name.startswith(inc_prefix):
+                      rel = m.name[len(inc_prefix):]
+                      dest = os.path.join(dev, "include", rel)
+                      if not os.path.exists(dest):  # never overwrite core files
+                          os.makedirs(os.path.dirname(dest), exist_ok=True)
+                          with tar.extractfile(m) as src, open(dest, "wb") as dst:
+                              shutil.copyfileobj(src, dst)
+                      n_headers += 1
+                  elif m.name.startswith(lib_prefix) and m.name.endswith(".lib"):
+                      rel = m.name[len(lib_prefix):]
+                      if "/" in rel:  # skip llvm/** and nested subtrees
+                          continue
+                      dest = os.path.join(dev, "lib", rel)
+                      if not os.path.exists(dest):
+                          with tar.extractfile(m) as src, open(dest, "wb") as dst:
+                              shutil.copyfileobj(src, dst)
+                      n_libs += 1
           thrust_cm = os.path.join(dev, "include", "thrust", "complex.h")
+          hip_sparse_h = os.path.join(dev, "include", "hipsparse", "hipsparse.h")
+          hip_sparse_lib = os.path.join(dev, "lib", "hipsparse.lib")
           assert os.path.isfile(thrust_cm), thrust_cm
+          assert os.path.isfile(hip_sparse_h), hip_sparse_h
+          assert os.path.isfile(hip_sparse_lib), hip_sparse_lib
+          assert os.path.isfile(os.path.join(dev, "lib", "amdhip64.lib"))
           print("extracted devel header files into core include tree:", n_headers)
+          print("extracted devel top-level import libs:", n_libs)
           print("thrust/complex.h:", os.path.getsize(thrust_cm), "bytes at", thrust_cm)
+          print("hipsparse:", os.path.getsize(hip_sparse_h), "bytes header +",
+                os.path.getsize(hip_sparse_lib), "bytes lib")
           PY
           python -c "import torch; print('torch', torch.__version__, 'HIP:', torch.version.hip)"
           python -c "import torch; assert torch.version.hip is not None, 'installed torch is NOT a ROCm build; cannot build the win_amd64 HIP wheel'"
