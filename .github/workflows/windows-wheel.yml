@@ -1,0 +1,187 @@
+name: Windows wheel (win_amd64, experimental)
+
+# Fork-safe / pre-publication gate workflow for the Windows ROCm wheel.
+#
+# Builds the win_amd64 wheel against the ROCm-enabled PyTorch Windows wheel
+# (TheRock modular SDK), runs the Gate 1-3 checks (binary audit, clean-room
+# install/import, CPU + mocked-win32 pytest) and uploads the .whl as an
+# artifact for inspection and on-hardware testing (Gate 4, see
+# scripts/verify_windows_gpu.ps1). This workflow NEVER publishes: the
+# publish job in publish.yml stays Linux-only until Windows GPU parity is
+# verified on real hardware (README: "EXPERIMENTAL (unverified on hardware)").
+#
+# Triggers: manual dispatch (fork-safe default) + PRs touching Windows-relevant
+# paths. The ROCm PyTorch Windows wheel is ~3 GB; the job is intentionally
+# manual/dispatch-only on forks to avoid burning CI quota on every push.
+on:
+  workflow_dispatch:
+    inputs:
+      python-version:
+        description: "Python version (cp312 minimum for ROCm torch wheels)"
+        required: false
+        default: "3.12"
+  pull_request:
+    paths:
+      - setup.py
+      - custom_rasterizer_kernel/**
+      - src/**
+      - tests/**
+      - .github/workflows/windows-wheel.yml
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows-wheel:
+    name: Build win_amd64 wheel (ROCm)
+    runs-on: windows-latest
+    env:
+      # Portable wheel targets; matches the Linux publish job. Setting
+      # PYTORCH_ROCM_ARCH also bypasses the broken offload-arch.exe
+      # auto-detection path in some ROCm portable installs.
+      PYTORCH_ROCM_ARCH: "gfx1030;gfx1100;gfx1101;gfx1102;gfx1200;gfx1201"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ github.event.inputs.python-version || '3.12' }}
+
+      - name: Install MSVC (via vswhere / VS image)
+        run: |
+          # windows-latest ships VS 2022 Build Tools; locate vcvarsall so the
+          # HIP SDK's clang-cl/MSVC host toolchain resolves.
+          "C:/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe" \
+            -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 \
+            -property installationPath
+          where cl.exe || echo "cl.exe not on base PATH (expected; dev shell supplies it)"
+
+      - name: Install ROCm PyTorch (Windows) and build requirements
+        run: |
+          python -m pip install --upgrade pip "setuptools>=77" wheel build
+          # ROCm-enabled PyTorch for Windows (TheRock). Falls back to the
+          # default index if the +rocm index layout changes; the HIP check
+          # below fails loudly when a CPU-only wheel got installed instead.
+          python -m pip install torch --index-url https://download.pytorch.org/whl/rocm || \
+            python -m pip install torch
+          python -m pip install pytest numpy opencv-python-headless Pillow pygltflib scipy pefile
+          python -c "import torch; print('torch', torch.__version__, 'HIP:', torch.version.hip)"
+          python -c "import torch; assert torch.version.hip is not None, 'installed torch is NOT a ROCm build; cannot build the win_amd64 HIP wheel'"
+
+      - name: Install Windows HIP SDK toolchain (rocm-sdk-devel via pip if available)
+        run: |
+          # Prefer the pip-installable TheRock modular SDK (ships hipcc.bat +
+          # HIP headers for Windows). If unavailable on this index, fall back
+          # to a system HIP SDK installed on the runner (HIP_PATH).
+          python -m pip install rocm-sdk-devel || echo "::warning::rocm-sdk-devel wheel not available on the index; relying on system HIP SDK"
+          python - <<'PY'
+          import os, shutil, sys
+          ok = shutil.which("hipcc") is not None
+          if not ok:
+              for var in ("HIP_PATH", "ROCM_PATH", "ROCM_HOME"):
+                  root = os.environ.get(var)
+                  if root and os.path.isdir(os.path.join(root, "bin")):
+                      ok = True
+                      break
+          print("HIP device compiler available:", ok)
+          sys.exit(0 if ok else 1)
+          PY
+
+      - name: Build win_amd64 wheel (no build isolation)
+        run: |
+          python -m build --wheel --no-isolation --outdir dist/
+          WHEEL=$(ls dist/custom_rasterizer_rocm-*-win_amd64.whl)
+          echo "Built: $WHEEL"
+          python -m zipfile -l "$WHEEL" | head -20
+
+      # Gate 1 (partial, CI-side): wheel contents audit.
+      - name: Gate 1 - wheel contents audit
+        run: |
+          WHEEL=$(ls dist/custom_rasterizer_rocm-*-win_amd64.whl)
+          python -m zipfile -l "$WHEEL" > wheel_contents.txt
+          grep -F 'custom_rasterizer_kernel/_C' wheel_contents.txt | grep -F '.pyd' \
+            || { echo "::error::wheel built without the native _C*.pyd extension"; exit 1; }
+          grep -F 'LICENSE.txt' wheel_contents.txt >/dev/null \
+            || { echo "::error::LICENSE.txt missing from wheel"; exit 1; }
+          # No stray build artifacts or bundled torch/ROCm binaries.
+          if grep -E '\.(obj|pdb|exp|lib)$|/build/temp|torch/lib|rocm' wheel_contents.txt; then
+            echo "::error::stray build artifacts or bundled torch/ROCm files in wheel"
+            exit 1
+          fi
+          cat wheel_contents.txt
+
+      # Gate 1 (partial, CI-side): PE import-table audit via pefile
+      # (dumpbin needs a VS dev shell; pefile is dependency-free).
+      - name: Gate 1 - _C.pyd DLL dependency audit (pefile)
+        run: |
+          WHEEL=$(ls dist/custom_rasterizer_rocm-*-win_amd64.whl)
+          python -m pip install --quiet pefile
+          python - <<'PY'
+          import glob, io, sys, zipfile
+          import pefile
+
+          wheel = glob.glob("dist/custom_rasterizer_rocm-*-win_amd64.whl")[0]
+          with zipfile.ZipFile(wheel) as zf:
+              pyd_names = [n for n in zf.namelist() if n.endswith(".pyd")]
+              assert pyd_names, "no .pyd in wheel"
+              data = zf.read(pyd_names[0])
+          pe = pefile.PE(data=io.BytesIO(data), fast_load=True)
+          pe.parse_data_directories(directories=[pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_IMPORT"]])
+          imports = sorted(e.dll.decode().lower() for e in getattr(pe, "DIRECTORY_ENTRY_IMPORT", []))
+          print("Imported DLLs:", imports)
+          failures = []
+          for dll in imports:
+              if dll.endswith("d.dll") and dll not in ("kernel32.dll",):
+                  # debug CRT (e.g. vcruntime140d.dll, msvcp140d.dll) must not
+                  # be referenced by a release wheel
+                  if dll.startswith(("vcruntime", "msvcp", "ucrtbase")):
+                      failures.append(f"debug CRT dependency: {dll}")
+          # Absolute build-machine paths must never appear in the import table
+          # or (checked below) in the debug directory.
+          blob = data.decode("latin-1", errors="ignore")
+          for token in ("D:\\a\\", "C:\\actions-runner", "/build/temp"):
+              if token in blob:
+                  failures.append(f"absolute build path leaked into pyd: {token}")
+          if failures:
+              print("::error::" + "; ".join(failures))
+              sys.exit(1)
+          print("OK: no debug CRT deps, no absolute build paths in", pyd_names[0])
+          PY
+
+      # Gate 3: CPU + mocked-win32 unit tests (GPU parity tests skip by design
+      # on the CPU-only windows-latest runner).
+      - name: Gate 3 - pytest (CPU-only; GPU parity skips)
+        env:
+          HIP_VISIBLE_DEVICES: ""
+          ROCR_VISIBLE_DEVICES: ""
+          CUDA_VISIBLE_DEVICES: ""
+        run: |
+          python -m pip install --quiet pytest
+          python -m pytest tests -v
+
+      # Gate 2 (CI-side): clean-room install of the built wheel into a fresh
+      # venv that has ONLY the ROCm torch (no build tools on PATH).
+      - name: Gate 2 - clean-room install and import
+        run: |
+          WHEEL=$(ls "$PWD"/dist/custom_rasterizer_rocm-*-win_amd64.whl)
+          python -m venv cleanroom
+          ./cleanroom/Scripts/python.exe -m pip install --quiet --upgrade pip
+          ./cleanroom/Scripts/python.exe -m pip install --no-index "$WHEEL" \
+            --find-links . 2>/dev/null || \
+          ./cleanroom/Scripts/python.exe -m pip install --no-deps "$WHEEL"
+          ./cleanroom/Scripts/python.exe -c "import custom_rasterizer, custom_rasterizer_kernel; print(custom_rasterizer_kernel._C.__file__)"
+
+      - name: Upload win_amd64 wheel artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-windows
+          path: dist/*.whl
+
+      - name: Upload wheel contents audit
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-wheel-audit
+          path: wheel_contents.txt

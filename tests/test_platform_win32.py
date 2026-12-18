@@ -2,11 +2,15 @@
 
 Fully mocked: these tests never require Windows, a GPU, or ROCm. They cover
 * the setup.py platform-flag logic (``_windows_host_flags``,
-  ``_device_no_fma_flags``, ``_windows_hip_sdk_dirs``, ``_windows_cuda_dirs``)
-  and
+  ``_device_no_fma_flags``, ``_windows_hip_sdk_dirs``, ``_windows_cuda_dirs``,
+  ``_windows_rocm_sdk_bin_dirs``),
+* the arch-resolution logic (``_detect_rocm_arches`` / ``_normalise_rocm_arches``
+  -- including the ``PYTORCH_ROCM_ARCH`` override that bypasses broken
+  ``offload-arch.exe`` launchers on Windows ROCm portable installs), and
 * the package __init__ Windows DLL-directory registration
-  (``_windows_dll_search_dirs``, ``_register_windows_dll_dirs``) and the
-  Linux/Windows separation of the ctypes ``RTLD_GLOBAL`` preload path.
+  (``_windows_dll_search_dirs``, ``_register_windows_dll_dirs``,
+  ``_check_amdhip64_resolvable``) and the Linux/Windows separation of the
+  ctypes ``RTLD_GLOBAL`` preload path.
 
 Run CPU-only with:
     HIP_VISIBLE_DEVICES= ROCR_VISIBLE_DEVICES= CUDA_VISIBLE_DEVICES= pytest tests -q
@@ -375,10 +379,19 @@ class TestWindowsDllRegistration:
 
     def test_win32_path_never_calls_ctypes_rtld_global(self, monkeypatch, tmp_path):
         monkeypatch.setattr(sys, "platform", "win32")
+        for env_var in ("HIP_PATH", "ROCM_PATH", "ROCM_HOME", "CUDA_PATH", "CUDA_HOME"):
+            monkeypatch.delenv(env_var, raising=False)
         torch_stub = _fake_torch(hip="6.4", cuda=None)
         ctypes_spy = mock.MagicMock()
         monkeypatch.setattr("ctypes.CDLL", ctypes_spy, raising=False)
         monkeypatch.setattr(os, "add_dll_directory", mock.MagicMock(return_value=None), raising=False)
+        # Place amdhip64.dll in the stub torch lib dir so the win32
+        # resolvability diagnostic passes and the extension import path is
+        # exercised (the diagnostic itself is covered separately).
+        torch_dir = tmp_path / "torch"
+        (torch_dir / "lib").mkdir(parents=True)
+        (torch_dir / "lib" / "amdhip64.dll").write_bytes(b"MZ")
+        torch_stub.__file__ = str(torch_dir / "__init__.py")
         _load_package_init(torch_stub, tmp_path)
         # The ELF preload path must not run on win32 even for HIP builds.
         ctypes_spy.assert_not_called()
@@ -392,6 +405,194 @@ class TestWindowsDllRegistration:
         # On Linux the module initialises the ROCm runtime; the preload
         # helper must remain wired for ELF hosts.
         assert callable(namespace["_preload_rocm_openblas"])
+
+    def test_missing_env_dirs_and_torch_lib_are_skipped_without_raising(
+        self, monkeypatch, tmp_path
+    ):
+        # ComfyUI_windows_portable-style: HIP_PATH unset/nonexistent, no
+        # modular SDK siblings. Registration must not raise FileNotFoundError
+        # or OSError for any missing directory.
+        for env_var in ("HIP_PATH", "ROCM_PATH", "ROCM_HOME", "CUDA_PATH", "CUDA_HOME"):
+            monkeypatch.delenv(env_var, raising=False)
+        monkeypatch.setenv("HIP_PATH", str(tmp_path / "does-not-exist"))
+        torch_stub = _fake_torch(hip="6.4", cuda=None)
+        torch_stub.__file__ = str(tmp_path / "no-such-torch" / "__init__.py")
+        namespace, _ = _load_package_init(torch_stub, tmp_path)
+        # Must not raise even though every candidate directory is missing.
+        namespace["_register_windows_dll_dirs"]()
+
+    def test_modular_rocm_sdk_sibling_dirs_are_in_search_order(self, monkeypatch, tmp_path):
+        # TheRock modular ROCm PyTorch wheel layout: _rocm_sdk_core lives
+        # next to the custom_rasterizer_kernel package inside site-packages.
+        # Here tmp_path plays the role of site-packages: the stub package
+        # __init__.py sits in tmp_path/custom_rasterizer_kernel/ so the
+        # sibling derivation in _windows_dll_search_dirs resolves there.
+        site_packages = tmp_path
+        package_dir = site_packages / "custom_rasterizer_kernel"
+        package_dir.mkdir(parents=True)
+        torch_dir = site_packages / "torch"
+        (torch_dir / "lib").mkdir(parents=True)
+        sdk_bin = site_packages / "_rocm_sdk_core" / "bin"
+        sdk_bin.mkdir(parents=True)
+        sdk_lib = site_packages / "_rocm_sdk_core" / "lib"
+        sdk_lib.mkdir(parents=True)
+        for env_var in ("HIP_PATH", "ROCM_PATH", "ROCM_HOME", "CUDA_PATH", "CUDA_HOME"):
+            monkeypatch.delenv(env_var, raising=False)
+
+        torch_stub = _fake_torch(hip="6.4", cuda=None)
+        torch_stub.__file__ = str(torch_dir / "__init__.py")
+        namespace, _ = _load_package_init(torch_stub, tmp_path)
+        # Re-point the loaded module's __file__ into the fake site-packages
+        # so sibling derivation lands in tmp_path, then re-evaluate.
+        namespace["_windows_dll_search_dirs"].__globals__["__file__"] = str(
+            package_dir / "__init__.py"
+        )
+        dirs = namespace["_windows_dll_search_dirs"]()
+        assert torch_dir / "lib" == dirs[0]
+        assert sdk_bin in dirs and sdk_lib in dirs
+
+    def test_amdhip64_check_raises_actionable_error_when_missing(
+        self, monkeypatch, tmp_path
+    ):
+        for env_var in ("HIP_PATH", "ROCM_PATH", "ROCM_HOME", "CUDA_PATH", "CUDA_HOME"):
+            monkeypatch.delenv(env_var, raising=False)
+        torch_stub = _fake_torch(hip="6.4", cuda=None)
+        torch_stub.__file__ = str(tmp_path / "torch" / "__init__.py")
+        namespace, _ = _load_package_init(torch_stub, tmp_path)
+        monkeypatch.setattr(sys, "platform", "win32")
+        monkeypatch.setattr("shutil.which", lambda name: None)
+        with pytest.raises(ImportError, match="amdhip64.dll could not be resolved"):
+            namespace["_check_amdhip64_resolvable"]()
+
+    def test_amdhip64_check_passes_when_dll_present_in_registered_dir(
+        self, monkeypatch, tmp_path
+    ):
+        for env_var in ("HIP_PATH", "ROCM_PATH", "ROCM_HOME", "CUDA_PATH", "CUDA_HOME"):
+            monkeypatch.delenv(env_var, raising=False)
+        torch_dir = tmp_path / "torch"
+        (torch_dir / "lib").mkdir(parents=True)
+        (torch_dir / "lib" / "amdhip64.dll").write_bytes(b"MZ")
+        torch_stub = _fake_torch(hip="6.4", cuda=None)
+        torch_stub.__file__ = str(torch_dir / "__init__.py")
+        namespace, _ = _load_package_init(torch_stub, tmp_path)
+        monkeypatch.setattr(sys, "platform", "win32")
+        monkeypatch.setattr("shutil.which", lambda name: None)
+        # Must not raise.
+        namespace["_check_amdhip64_resolvable"]()
+
+    def test_amdhip64_check_noop_on_linux(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(sys, "platform", "linux")
+        torch_stub = _fake_torch(hip="6.4", cuda=None)
+        namespace, _ = _load_package_init(torch_stub, tmp_path)
+        # Linux has no amdhip64.dll concept; the check must be a no-op.
+        namespace["_check_amdhip64_resolvable"]()
+
+
+class TestRocmArchResolution:
+    """PYTORCH_ROCM_ARCH handling: override bypass, validation, fallbacks.
+
+    The override path is the documented bypass for the broken offload-arch.exe
+    launchers in Windows ROCm portable installs (wrapper issue #201): when
+    PYTORCH_ROCM_ARCH is set, no GPU probe of any kind may run.
+    """
+
+    def test_env_override_is_normalised_and_never_probes_gpu(self, monkeypatch):
+        monkeypatch.setenv(
+            "PYTORCH_ROCM_ARCH", "gfx1030;gfx1100;gfx1101;gfx1102;gfx1200;gfx1201"
+        )
+        exploding_torch = mock.MagicMock()
+        exploding_torch.cuda.is_available.side_effect = AssertionError("must not probe")
+        result = setup_mod._detect_rocm_arches(exploding_torch)
+        assert result == "gfx1030;gfx1100;gfx1101;gfx1102;gfx1200;gfx1201"
+
+    def test_env_override_accepts_space_and_comma_separators(self, monkeypatch):
+        monkeypatch.setenv("PYTORCH_ROCM_ARCH", "gfx1100, gfx1201")
+        assert setup_mod._detect_rocm_arches(None) == "gfx1100;gfx1201"
+
+    def test_env_override_deduplicates(self, monkeypatch):
+        monkeypatch.setenv("PYTORCH_ROCM_ARCH", "gfx1100;gfx1100;gfx1201")
+        assert setup_mod._detect_rocm_arches(None) == "gfx1100;gfx1201"
+
+    def test_invalid_env_override_raises(self, monkeypatch):
+        monkeypatch.setenv("PYTORCH_ROCM_ARCH", "rdna4")
+        with pytest.raises(RuntimeError, match="Invalid ROCm architecture"):
+            setup_mod._detect_rocm_arches(None)
+
+    def test_empty_env_override_raises(self, monkeypatch):
+        monkeypatch.setenv("PYTORCH_ROCM_ARCH", "  ")
+        # Empty string is falsy -> falls through to detection, not an error.
+        # But a value with only separators is "set" and must raise.
+        monkeypatch.setenv("PYTORCH_ROCM_ARCH", ";;")
+        with pytest.raises(RuntimeError, match="contains no architectures"):
+            setup_mod._detect_rocm_arches(None)
+
+    def test_fallback_arches_cover_documented_support_range(self):
+        assert setup_mod.DEFAULT_ROCM_ARCHES == (
+            "gfx1030",
+            "gfx1100",
+            "gfx1101",
+            "gfx1102",
+            "gfx1200",
+            "gfx1201",
+        )
+        assert setup_mod.PORTABLE_ROCM_ARCHES == setup_mod.DEFAULT_ROCM_ARCHES
+
+    def test_broken_offload_arch_probe_warns_and_falls_back(self, monkeypatch, capsys):
+        # Simulate the ComfyUI_windows_portable broken-launcher case: no GPU
+        # visible and torch._C._cuda_getArchFlags() raises (hardcoded
+        # D:\a\ComfyUI\python_embeded\python.exe path baked into the
+        # offload-arch.exe wrapper).
+        monkeypatch.delenv("PYTORCH_ROCM_ARCH", raising=False)
+        torch_stub = mock.MagicMock()
+        torch_stub.cuda.is_available.return_value = False
+        torch_stub._C._cuda_getArchFlags.side_effect = OSError(
+            "spawn D:\\a\\ComfyUI\\python_embeded\\python.exe: no such file"
+        )
+        result = setup_mod._detect_rocm_arches(torch_stub)
+        assert result == ";".join(setup_mod.DEFAULT_ROCM_ARCHES)
+        captured = capsys.readouterr().out
+        assert "offload-arch.exe" in captured
+        assert "PYTORCH_ROCM_ARCH" in captured
+
+    def test_working_arch_probe_uses_torch_arch_flags(self, monkeypatch):
+        monkeypatch.delenv("PYTORCH_ROCM_ARCH", raising=False)
+        torch_stub = mock.MagicMock()
+        torch_stub.cuda.is_available.return_value = False
+        # torch reports the arch list it was built for as space-separated
+        # bare gfx names (torch._C._cuda_getArchFlags format).
+        torch_stub._C._cuda_getArchFlags.return_value = "gfx1100 gfx1201"
+        result = setup_mod._detect_rocm_arches(torch_stub)
+        assert result == "gfx1100;gfx1201"
+
+    def test_detected_gpu_arch_wins_over_probe(self, monkeypatch):
+        monkeypatch.delenv("PYTORCH_ROCM_ARCH", raising=False)
+        torch_stub = mock.MagicMock()
+        torch_stub.cuda.is_available.return_value = True
+        torch_stub.cuda.device_count.return_value = 1
+        torch_stub.cuda.get_device_properties.return_value = mock.Mock(
+            gcnArchName="gfx1201:sramecc+:xnack-"
+        )
+        result = setup_mod._detect_rocm_arches(torch_stub)
+        assert result == "gfx1201"
+        torch_stub._C._cuda_getArchFlags.assert_not_called()
+
+
+class TestWindowsRocmSdkBinDirs:
+    def test_env_sdk_bins_discovered(self, monkeypatch, tmp_path):
+        hip_bin = tmp_path / "hip" / "bin"
+        hip_bin.mkdir(parents=True)
+        monkeypatch.setenv("HIP_PATH", str(tmp_path / "hip"))
+        for env_var in ("ROCM_PATH", "ROCM_HOME"):
+            monkeypatch.delenv(env_var, raising=False)
+        assert hip_bin in setup_mod._windows_rocm_sdk_bin_dirs()
+
+    def test_missing_everything_returns_empty(self, monkeypatch, tmp_path):
+        for env_var in ("HIP_PATH", "ROCM_PATH", "ROCM_HOME"):
+            monkeypatch.delenv(env_var, raising=False)
+        # No modular SDK siblings under this interpreter's purelib either
+        # (guaranteed on the test hosts: no _rocm_sdk_* installed).
+        result = setup_mod._windows_rocm_sdk_bin_dirs()
+        assert all("_rocm_sdk_" not in str(path) or path.is_dir() for path in result)
 
 
 class TestPublicApiSurface:

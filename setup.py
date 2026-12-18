@@ -5,8 +5,12 @@ Supported platforms:
   or the CUDA compatibility build.
 * Windows (``sys.platform == "win32"``): MSVC/clang-cl host builds with
   ``/O2 /fp:precise`` and the HIP SDK / CUDA toolkit located via ``HIP_PATH``,
-  ``ROCM_PATH``/``ROCM_HOME``, or ``CUDA_PATH``. Windows GPU testing is
-  experimental; CPU reference behaviour is identical across platforms.
+  ``ROCM_PATH``/``ROCM_HOME``, or ``CUDA_PATH``; device compilation goes
+  through the HIP SDK's ``hipcc`` (``--offload-arch`` flags from
+  ``PYTORCH_ROCM_ARCH``, which also bypasses the broken ``offload-arch.exe``
+  launchers shipped in some Windows ROCm portable distributions -- see
+  ComfyUI-Hunyuan3DWrapper issue #201). Windows GPU testing is experimental;
+  CPU reference behaviour is identical across platforms.
 """
 
 from __future__ import annotations
@@ -46,10 +50,26 @@ def _require_torch():
 
 
 ROOT = Path(__file__).parent.resolve()
-DEFAULT_ROCM_ARCHES = ("gfx1100", "gfx1200", "gfx1201")
+# Portable wheel default: the full documented support range RDNA2 (gfx1030)
+# through RDNA4 (gfx1201). Used only when PYTORCH_ROCM_ARCH is unset AND no
+# GPU is visible during the build (CI wheel builds and sdist rebuilds);
+# on-machine builds detect the installed GPU instead.
+DEFAULT_ROCM_ARCHES = ("gfx1030", "gfx1100", "gfx1101", "gfx1102", "gfx1200", "gfx1201")
+
+
+# Kept as an alias so tests/docs can reference the canonical portable set.
+PORTABLE_ROCM_ARCHES = DEFAULT_ROCM_ARCHES
 
 
 def _normalise_rocm_arches(raw: str) -> str:
+    """Normalise a raw PYTORCH_ROCM_ARCH value to 'gfxA;gfxB;...' form.
+
+    Accepts ';', ',' or whitespace separated architectures (the Windows HIP
+    SDK and ComfyUI portable docs spell them ';'-separated, shell scripts
+    space-separated). Invalid values raise instead of silently producing an
+    unusable wheel: a typo like 'gfx1030;' with a stray token must not
+    degrade to a default build.
+    """
     arches = [item for item in re.split(r"[;,\s]+", raw.strip()) if item]
     if not arches:
         raise RuntimeError("PYTORCH_ROCM_ARCH was set but contains no architectures")
@@ -59,16 +79,64 @@ def _normalise_rocm_arches(raw: str) -> str:
     return ";".join(dict.fromkeys(arches))
 
 
+def _offload_arch_probe_works(torch) -> bool:
+    """True when torch's GPU architecture auto-detection is usable.
+
+    On Windows the ROCm portable distributions (ComfyUI_windows_portable and
+    friends) have shipped ``offload-arch.exe`` launchers with hardcoded CI
+    runner paths baked in (e.g. ``D:\\a\\ComfyUI\\python_embeded\\python.exe``
+    -- see ComfyUI-Hunyuan3DWrapper issue #201 and ROCm/TheRock#9209). When
+    torch's own arch detection (``torch._C._cuda_getArchFlags``, which backs
+    ``_get_rocm_arch_flags`` when ``PYTORCH_ROCM_ARCH`` is unset) cannot run,
+    the only reliable path is an explicit ``PYTORCH_ROCM_ARCH``; probing it
+    here converts that into an actionable error message instead of a
+    cryptic launcher failure deep inside the compile step.
+    """
+    try:
+        torch._C._cuda_getArchFlags()
+    except Exception as exc:  # noqa: BLE001 - launcher failures vary widely
+        print(
+            f"WARNING: GPU architecture auto-detection failed ({exc!r}); this "
+            "is typical of Windows ROCm portable installs with a broken "
+            "offload-arch.exe launcher. Set PYTORCH_ROCM_ARCH explicitly, e.g.\n"
+            f'    set PYTORCH_ROCM_ARCH={";".join(PORTABLE_ROCM_ARCHES)}'
+        )
+        return False
+    return True
+
+
 def _detect_rocm_arches(torch=None) -> str:
+    """Resolve the target GPU architectures for this build.
+
+    Priority:
+    1. ``PYTORCH_ROCM_ARCH`` when set (also the documented bypass for broken
+       ``offload-arch.exe`` on Windows portable ROCm installs) -- never
+       probes the GPU in this case.
+    2. torch's own arch auto-detection (works on Linux; on Windows may fail
+       with the broken-launcher issue, which is why an explicit env var is
+       always the recommended path there).
+    3. The documented portable fallback set.
+    """
     configured = os.environ.get("PYTORCH_ROCM_ARCH")
     if configured:
-        return _normalise_rocm_arches(configured)
+        arches = _normalise_rocm_arches(configured)
+        print(f"Using PYTORCH_ROCM_ARCH override: {arches}")
+        return arches
 
     detected: list[str] = []
     if torch is not None and torch.cuda.is_available():
         for device_index in range(torch.cuda.device_count()):
             properties = torch.cuda.get_device_properties(device_index)
             arch = getattr(properties, "gcnArchName", "").split(":", 1)[0]
+            if re.fullmatch(r"gfx[0-9a-f]+", arch) and arch not in detected:
+                detected.append(arch)
+
+    if not detected and torch is not None and _offload_arch_probe_works(torch):
+        # torch may know the arch list it was built for even without a
+        # visible GPU (e.g. building portable wheels on a CPU-only runner).
+        arch_flags = torch._C._cuda_getArchFlags() or ""
+        for token in arch_flags.split():
+            arch = token.split(":", 1)[0]
             if re.fullmatch(r"gfx[0-9a-f]+", arch) and arch not in detected:
                 detected.append(arch)
 
@@ -123,14 +191,19 @@ def _device_no_fma_flags() -> list[str]:
     * hipcc-on-clang (ROCm's clang-based hipcc) rejects ``--fmad`` and
       forwards unknown options to clang++, whose spelling is
       ``-ffp-contract=off``.
-    * On Windows the HIP SDK ships ``hipcc.bat`` (clang-cl based), which
-      rejects ``--fmad`` the same way; the clang spelling ``-ffp-contract=off``
-      is returned directly without probing (the probe itself would need a
-      POSIX-style shell pipe).
+    * On Windows the HIP SDK ships a clang-cl based ``hipcc`` which rejects
+      ``--fmad`` the same way, so the clang spelling ``-ffp-contract=off``
+      is returned directly WITHOUT probing: some Windows ROCm portable
+      distributions (ComfyUI_windows_portable) ship broken ``offload-arch.exe``
+      / launcher wrappers with hardcoded CI-runner paths
+      (e.g. ``D:\\a\\ComfyUI\\python_embeded\\python.exe``, wrapper issue #201)
+      and any subprocess probe can hang or die with a cryptic error. The
+      timeout-guarded probe below runs on POSIX hosts only.
     """
     if sys.platform == "win32":
         # clang-cl understands -ffp-contract=off; --fmad is nvcc-only and
-        # hipcc.bat on Windows is clang-cl based.
+        # Windows hipcc is clang-cl based. Never probe on win32: broken
+        # ROCm portable launchers (offload-arch.exe) must not be touched.
         return ["-ffp-contract=off"]
     hipcc = shutil.which("hipcc")
     if hipcc:
@@ -166,7 +239,11 @@ def _windows_hip_sdk_dirs() -> dict[str, Path]:
     """Locate the Windows HIP SDK include/lib/bin directories.
 
     Search order: ``HIP_PATH`` (the canonical HIP SDK root), then
-    ``ROCM_PATH`` / ``ROCM_HOME``. Returns only directories that exist.
+    ``ROCM_PATH`` / ``ROCM_HOME``. Returns only directories that exist;
+    when no env-var root yields anything, falls back to the TheRock
+    modular SDK module wheels installed next to site-packages
+    (``_rocm_sdk_devel``/``_rocm_sdk_core``/``_rocm_sdk_libraries``), so a
+    wheel-only install (no system HIP SDK) can still find headers/libs.
     """
     roots: list[Path] = []
     for env_var in ("HIP_PATH", "ROCM_PATH", "ROCM_HOME"):
@@ -181,7 +258,38 @@ def _windows_hip_sdk_dirs() -> dict[str, Path]:
                 found.setdefault(name, candidate)
         if found:
             break
+    if not found:
+        purelib = Path(sysconfig.get_paths()["purelib"])
+        for module in ("_rocm_sdk_devel", "_rocm_sdk_core", "_rocm_sdk_libraries"):
+            for name in ("include", "lib", "bin"):
+                candidate = purelib / module / name
+                if candidate.is_dir():
+                    found.setdefault(name, candidate)
     return found
+
+
+def _windows_rocm_sdk_bin_dirs() -> list[Path]:
+    """Locate TheRock modular SDK / HIP SDK ``bin`` directories (hipcc).
+
+    ``rocm-sdk-devel`` ships ``hipcc.bat`` under ``bin`` on Windows. Used
+    by :func:`_device_compiler_available` to detect a device compiler in
+    wheel-only installs (no system HIP SDK, no hipcc on PATH), and by the
+    win32 link configuration to find the SDK ``lib`` directory that sits
+    next to it.
+    """
+    candidates: list[Path] = []
+    for env_var in ("HIP_PATH", "ROCM_PATH", "ROCM_HOME"):
+        raw = os.environ.get(env_var)
+        if raw:
+            candidates.append(Path(raw) / "bin")
+    purelib = Path(sysconfig.get_paths()["purelib"])
+    for module in ("_rocm_sdk_devel", "_rocm_sdk_core", "_rocm_sdk_libraries"):
+        candidates.append(purelib / module / "bin")
+    seen: list[Path] = []
+    for path in candidates:
+        if path.is_dir() and path not in seen:
+            seen.append(path)
+    return seen
 
 
 def _windows_cuda_dirs() -> dict[str, Path]:
@@ -285,12 +393,16 @@ def _device_compiler_available(is_rocm: bool) -> bool:
     """True when a compiler capable of building .hip/.cu sources exists.
 
     On win32 the HIP SDK / CUDA toolkit provide hipcc / nvcc next to their
-    include/lib directories; on Linux they must be on PATH. Without one,
-    torch's cpp_extension would fall back to plain c++ on .hip sources and
-    fail, so the build is skipped instead (CPU-only CI runners).
+    include/lib directories, or the TheRock modular SDK wheels ship
+    ``hipcc.bat`` under their ``bin`` directory; on Linux they must be on
+    PATH. Without one, torch's cpp_extension would fall back to plain c++
+    on .hip sources and fail, so the build is skipped instead (CPU-only CI
+    runners).
     """
     if is_win32:
-        if is_rocm and (shutil.which("hipcc") or _windows_hip_sdk_dirs()):
+        if is_rocm and (
+            shutil.which("hipcc") or _windows_hip_sdk_dirs() or _windows_rocm_sdk_bin_dirs()
+        ):
             return True
         if not is_rocm and (shutil.which("nvcc") or _windows_cuda_dirs()):
             return True
@@ -334,13 +446,18 @@ def _build_extension():
         setup()
         return
 
-    if (is_rocm or is_cuda) and not is_win32 and not _device_compiler_available(is_rocm):
+    # On every platform (including win32) a missing device compiler means we
+    # must not invoke plain c++ on device sources; degrade to a metadata-only
+    # install instead (CPU-only CI runners; Windows without an installed HIP
+    # SDK or rocm-sdk-devel wheel).
+    if (is_rocm or is_cuda) and not _device_compiler_available(is_rocm):
         missing = "hipcc" if is_rocm else "nvcc"
         print(
-            f"No {missing} compiler found on PATH; skipping the native "
-            "extension build instead of invoking plain c++ on device "
-            "sources. Install the ROCm/CUDA toolkit, or set "
-            "CUSTOM_RASTERIZER_SKIP_NATIVE=1 to silence this."
+            f"No {missing} compiler found (PATH, HIP_PATH/ROCM_PATH, or "
+            "modular rocm-sdk wheels); skipping the native extension build "
+            "instead of invoking plain c++ on device sources. Install the "
+            "ROCm/CUDA toolkit, or set CUSTOM_RASTERIZER_SKIP_NATIVE=1 to "
+            "silence this."
         )
         setup()
         return
@@ -358,16 +475,28 @@ def _build_extension():
         if is_win32:
             # Windows: MSVC/clang-cl host flags; /fp:precise keeps host
             # rounding IEEE-strict so it matches the contraction-free device
-            # compiler.
+            # compiler (hipcc.bat rejects --fmad, so the clang spelling
+            # -ffp-contract=off is used without probing -- see
+            # _device_no_fma_flags).
             cxx_flags = _windows_host_flags()
             device_flags = ["-O2"] + _device_no_fma_flags()
             extension_factory = CppExtension
-            # Windows HIP SDK / CUDA toolkit directories (no RPATH: DLL search
-            # order is handled at runtime by os.add_dll_directory in the
-            # package __init__; link-time dirs are resolved here).
+            # Windows HIP SDK / CUDA toolkit / modular-SDK directories (no
+            # RPATH: DLL search order is handled at runtime by
+            # os.add_dll_directory in the package __init__; link-time dirs
+            # are resolved here). The modular SDK bin dirs contribute their
+            # sibling lib dirs (amdhip64.lib, c10_hip.lib, torch_hip.lib).
             hip_dirs = _windows_hip_sdk_dirs()
             cuda_dirs = _windows_cuda_dirs()
-            library_dirs = [str(path) for path in (*hip_dirs.values(), *cuda_dirs.values())]
+            sdk_lib_dirs = [
+                path.parent / "lib"
+                for path in _windows_rocm_sdk_bin_dirs()
+                if (path.parent / "lib").is_dir()
+            ]
+            library_dirs = [
+                str(path)
+                for path in (*hip_dirs.values(), *cuda_dirs.values(), *sdk_lib_dirs)
+            ]
             extension_kwargs = {
                 "library_dirs": [*library_dirs, *_safe_cuda_library_paths(library_paths)],
                 "libraries": ["amdhip64", "c10_hip", "torch_hip"],

@@ -59,9 +59,15 @@ bit-identical to the C++ CPU reference on tested hardware.
 
 - Linux with a ROCm-enabled PyTorch build (`torch.version.hip is not None`),
   or a CUDA-enabled PyTorch for the compatibility build.
-- An AMD GPU from the RDNA3/RDNA4 families for the native HIP kernels
-  (tested on `gfx1201`; default fallback build targets are
-  `gfx1100;gfx1200;gfx1201`).
+- Windows (`win_amd64`) with the AMD HIP SDK for Windows or the ROCm/HIP
+  PyTorch wheels (TheRock modular SDK) -- **EXPERIMENTAL (unverified on
+  hardware)**: the Windows build/runtime path is implemented and CI-built,
+  but on-GPU parity has only been verified on Linux ROCm (`gfx1201`) so
+  far. `win_amd64` wheels are NOT published to PyPI until
+  `scripts/verify_windows_gpu.ps1` passes on a real RDNA2/3/4 GPU.
+- An AMD GPU from the RDNA2/RDNA3/RDNA4 families for the native HIP kernels
+  (tested on `gfx1201`; portable wheel fallback build targets are
+  `gfx1030;gfx1100;gfx1101;gfx1102;gfx1200;gfx1201`).
 - Python 3.10-3.14 (see the compatibility matrix below).
 
 ## Installation
@@ -100,6 +106,19 @@ build sees the installed torch:
 ```bash
 pip install --no-build-isolation .
 ```
+
+On Windows, install the HIP SDK for Windows (or the TheRock
+`rocm-sdk-devel` wheel) plus a ROCm-enabled PyTorch build, then:
+
+```powershell
+$env:PYTORCH_ROCM_ARCH = "gfx1030;gfx1100;gfx1101;gfx1102;gfx1200;gfx1201"
+pip install --no-build-isolation .
+```
+
+Setting `PYTORCH_ROCM_ARCH` is also the documented workaround for the
+broken `offload-arch.exe` launchers shipped in some Windows ROCm portable
+distributions (`ComfyUI_windows_portable`): when the variable is set, the
+build never invokes the GPU architecture auto-detection path.
 
 To force a source build even when a prebuilt wheel exists (for example to
 target your own GPU architectures):
