@@ -101,7 +101,11 @@ def _windows_dll_search_dirs() -> list[Path]:
        on Windows the modular SDK ships ``amdhip64.dll`` under both; the
        ``lib`` entry covers layouts where the DLL sits next to the import
        libraries). This covers modular ROCm PyTorch wheels without any
-       system-wide ROCm install.
+       system-wide ROCm install. Candidate site-packages roots are
+       derived from BOTH ``torch.__file__`` and this package's own
+       location, plus the importable ``rocm_sdk`` module root, so repo
+       checkouts and editable installs (where this package is NOT inside
+       site-packages) still find the SDK that sits next to torch.
     3. The HIP SDK ``bin`` from ``HIP_PATH`` / ``ROCM_PATH`` / ``ROCM_HOME``
        (standard venv + system HIP SDK).
     4. The CUDA toolkit ``bin`` from ``CUDA_PATH`` / ``CUDA_HOME`` (CUDA
@@ -114,12 +118,30 @@ def _windows_dll_search_dirs() -> list[Path]:
     """
     directories: list[Path] = [Path(torch.__file__).resolve().parent / "lib"]
 
-    # This package's directory IS site-packages/custom_rasterizer_kernel, so
-    # its parent is the site-packages root holding the modular SDK modules.
-    site_packages = Path(__file__).resolve().parent.parent
-    for module in ("_rocm_sdk_core", "_rocm_sdk_libraries", "_rocm_sdk_devel"):
-        for sub in ("bin", "lib"):
-            directories.append(site_packages / module / sub)
+    # Candidate site-packages roots: torch's own location (torch/lib's
+    # parent) and this package's location. They coincide in a normal
+    # install but differ for repo checkouts / editable installs, where
+    # torch and the modular SDK still live in site-packages.
+    roots = [
+        Path(torch.__file__).resolve().parent.parent,
+        Path(__file__).resolve().parent.parent,
+    ]
+    try:
+        import rocm_sdk  # noqa: PLC0415 - optional, TheRock modular SDK
+    except Exception:
+        pass
+    else:
+        root = getattr(rocm_sdk, "__file__", None)
+        if root:
+            roots.append(Path(root).resolve().parent)
+    seen: set[Path] = set()
+    for root in roots:
+        for module in ("_rocm_sdk_core", "_rocm_sdk_libraries", "_rocm_sdk_devel"):
+            for sub in ("bin", "lib"):
+                candidate = root / module / sub
+                if candidate not in seen:
+                    seen.add(candidate)
+                    directories.append(candidate)
 
     for env_var in ("HIP_PATH", "ROCM_PATH", "ROCM_HOME"):
         raw = os.environ.get(env_var)

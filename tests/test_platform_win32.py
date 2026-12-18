@@ -174,13 +174,14 @@ class TestWindowsHipSdkDirs:
     def test_rocm_path_fallback(self, monkeypatch, tmp_path):
         rocm_root = tmp_path / "rocm"
         (rocm_root / "bin").mkdir(parents=True)
-        monkeypatch.delenv("HIP_PATH", raising=False)
+        for env_var in ("HIP_PATH", "ROCM_PATH", "ROCM_HOME", "CUDA_PATH", "CUDA_HOME"):
+            monkeypatch.delenv(env_var, raising=False)
         monkeypatch.setenv("ROCM_PATH", str(rocm_root))
         dirs = setup_mod._windows_hip_sdk_dirs()
         assert dirs == {"bin": rocm_root / "bin"}
 
     def test_missing_everything_returns_empty(self, monkeypatch):
-        for env_var in ("HIP_PATH", "ROCM_PATH", "ROCM_HOME"):
+        for env_var in ("HIP_PATH", "ROCM_PATH", "ROCM_HOME", "CUDA_PATH", "CUDA_HOME"):
             monkeypatch.delenv(env_var, raising=False)
         assert setup_mod._windows_hip_sdk_dirs() == {}
 
@@ -296,6 +297,8 @@ class TestWindowsCudaDirs:
         (cuda_root / "include").mkdir(parents=True)
         (cuda_root / "lib" / "x64").mkdir(parents=True)
         (cuda_root / "bin").mkdir(parents=True)
+        for env_var in ("CUDA_PATH", "CUDA_HOME", "HIP_PATH", "ROCM_PATH", "ROCM_HOME"):
+            monkeypatch.delenv(env_var, raising=False)
         monkeypatch.setenv("CUDA_PATH", str(cuda_root))
         dirs = setup_mod._windows_cuda_dirs()
         assert dirs["include"] == cuda_root / "include"
@@ -334,6 +337,8 @@ class TestSkipNative:
 class TestDeviceCompilerAvailable:
     def test_linux_rocm_requires_hipcc_on_path(self, monkeypatch):
         monkeypatch.setattr(sys, "platform", "linux")
+        for env_var in ("HIP_PATH", "ROCM_PATH", "ROCM_HOME", "CUDA_PATH", "CUDA_HOME"):
+            monkeypatch.delenv(env_var, raising=False)
         monkeypatch.setattr(setup_mod.shutil, "which", lambda name: None)
         assert setup_mod._device_compiler_available(is_rocm=True) is False
         monkeypatch.setattr(
@@ -343,6 +348,8 @@ class TestDeviceCompilerAvailable:
 
     def test_linux_cuda_requires_nvcc_on_path(self, monkeypatch):
         monkeypatch.setattr(sys, "platform", "linux")
+        for env_var in ("HIP_PATH", "ROCM_PATH", "ROCM_HOME", "CUDA_PATH", "CUDA_HOME"):
+            monkeypatch.delenv(env_var, raising=False)
         monkeypatch.setattr(setup_mod.shutil, "which", lambda name: None)
         assert setup_mod._device_compiler_available(is_rocm=False) is False
         monkeypatch.setattr(
@@ -357,8 +364,8 @@ class TestDeviceCompilerAvailable:
         (hip_root / "bin").mkdir(parents=True)
         monkeypatch.setattr(setup_mod, "is_win32", True)
         monkeypatch.setattr(setup_mod.shutil, "which", lambda name: None)
-        monkeypatch.delenv("ROCM_PATH", raising=False)
-        monkeypatch.delenv("ROCM_HOME", raising=False)
+        for env_var in ("HIP_PATH", "ROCM_PATH", "ROCM_HOME", "CUDA_PATH", "CUDA_HOME"):
+            monkeypatch.delenv(env_var, raising=False)
         monkeypatch.setenv("HIP_PATH", str(hip_root))
         assert setup_mod._device_compiler_available(is_rocm=True) is True
 
@@ -501,6 +508,8 @@ class TestWindowsDllRegistration:
 
     def test_linux_path_preloads_openblas_with_rtld_global(self, monkeypatch, tmp_path):
         monkeypatch.setattr(sys, "platform", "linux")
+        for env_var in ("HIP_PATH", "ROCM_PATH", "ROCM_HOME", "CUDA_PATH", "CUDA_HOME"):
+            monkeypatch.delenv(env_var, raising=False)
         torch_stub = _fake_torch(hip="6.4", cuda=None)
         ctypes_spy = mock.MagicMock()
         monkeypatch.setattr("ctypes.CDLL", ctypes_spy, raising=False)
@@ -585,10 +594,42 @@ class TestWindowsDllRegistration:
 
     def test_amdhip64_check_noop_on_linux(self, monkeypatch, tmp_path):
         monkeypatch.setattr(sys, "platform", "linux")
+        for env_var in ("HIP_PATH", "ROCM_PATH", "ROCM_HOME", "CUDA_PATH", "CUDA_HOME"):
+            monkeypatch.delenv(env_var, raising=False)
         torch_stub = _fake_torch(hip="6.4", cuda=None)
         namespace, _ = _load_package_init(torch_stub, tmp_path)
         # Linux has no amdhip64.dll concept; the check must be a no-op.
         namespace["_check_amdhip64_resolvable"]()
+
+    def test_search_dirs_find_sdk_via_torch_when_package_is_out_of_tree(
+        self, monkeypatch, tmp_path
+    ):
+        # Repo-checkout / editable-install layout: custom_rasterizer_kernel
+        # __file__ lives in a separate repo tree while torch and the
+        # modular SDK live in site-packages. Sibling discovery must derive
+        # a candidate root from torch.__file__ as well (run 50393573595).
+        site_packages = tmp_path / "site-packages"
+        torch_dir = site_packages / "torch"
+        (torch_dir / "lib").mkdir(parents=True)
+        sdk_bin = site_packages / "_rocm_sdk_core" / "bin"
+        sdk_bin.mkdir(parents=True)
+        repo_checkout = tmp_path / "repo" / "custom_rasterizer_kernel"
+        repo_checkout.mkdir(parents=True)
+        for env_var in ("HIP_PATH", "ROCM_PATH", "ROCM_HOME", "CUDA_PATH", "CUDA_HOME"):
+            monkeypatch.delenv(env_var, raising=False)
+
+        torch_stub = _fake_torch(hip="6.4", cuda=None)
+        torch_stub.__file__ = str(torch_dir / "__init__.py")
+        namespace, _ = _load_package_init(torch_stub, tmp_path)
+        # Re-point the loaded module's __file__ into the fake repo checkout
+        # so the package-relative sibling derivation misses the SDK.
+        namespace["_windows_dll_search_dirs"].__globals__["__file__"] = str(
+            repo_checkout / "__init__.py"
+        )
+        dirs = namespace["_windows_dll_search_dirs"]()
+        assert sdk_bin in dirs
+        # And the list stays deduplicated.
+        assert len(dirs) == len(set(dirs))
 
 
 class TestRocmArchResolution:

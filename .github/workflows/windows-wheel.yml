@@ -606,20 +606,14 @@ jobs:
           CUDA_VISIBLE_DEVICES: ""
         run: |
           python -m pip install --quiet pytest
-          # Run pytest from a neutral temp dir with the repo tests dir
-          # passed explicitly. From the repo checkout,
-          # `import custom_rasterizer_kernel` (via tests/conftest.py)
-          # resolves to the SOURCE tree, whose _rocm_sdk_* sibling lookup
-          # resolves against the repo root (dirs nonexistent), so the
-          # amdhip64 resolvability check fails (run 50393573595). From the
-          # temp dir the import resolves to the INSTALLED wheel in
-          # site-packages, where the modular SDK siblings exist.
-          # PYTHONPATH keeps the repo root importable so pytest's
-          # rootdir/conftest resolution still finds the repo.
-          REPO_DIR=$(pwd)
-          WORK_DIR=$(mktemp -d)
-          cd "$WORK_DIR"
-          PYTHONPATH="$REPO_DIR" python -m pytest "$REPO_DIR/tests" -v
+          # pytest runs from the repo checkout (tests read setup.py from
+          # the repo root). The conftest import of custom_rasterizer_kernel
+          # resolves to the source tree, whose DLL registration must find
+          # the modular SDK next to torch in site-packages -- handled by
+          # the torch.__file__-relative search in __init__.py; no
+          # HIP_PATH/ROCM_PATH export is needed (or wanted: exporting them
+          # broke hermetic unit-test isolation in run 50396057907).
+          python -m pytest tests -v
 
       # Gate 2 (CI-side): clean-room install of the built wheel into a fresh
       # venv that has ONLY the ROCm torch (no build tools on PATH).

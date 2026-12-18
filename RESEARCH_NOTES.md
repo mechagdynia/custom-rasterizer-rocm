@@ -226,6 +226,22 @@ Research performed on 2026-12-12 before changing the rasterizer sources.
     package; brittle across upgrades) and `-DC10_API=__declspec(dllexport)`
     extension flags (masks the broken import lib).
 
+17. **Windows DLL discovery must not assume the package lives in
+    site-packages** (CI runs 50393573595 / 50396057907 / 50398768136).
+    The modular TheRock SDK ships `amdhip64_7.dll` under
+    `_rocm_sdk_core/bin` in site-packages -- NOT in `torch/lib` -- so
+    `_windows_dll_search_dirs()` originally derived the `_rocm_sdk_*`
+    sibling root solely from `Path(__file__).parent.parent`. That fails
+    whenever `custom_rasterizer_kernel` is imported from a repo checkout
+    or editable install (Gate 3 pytest runs from the repo root), and the
+    amdhip64 resolvability check then raised. Fix: derive candidate roots
+    from BOTH `torch.__file__` and the package `__file__` (plus the
+    importable `rocm_sdk` module root when present), deduplicated in
+    order. Do NOT work around this by exporting `HIP_PATH`/`ROCM_PATH` in
+    the CI step: run 50396057907 proved the exports leak into the
+    env-isolation unit tests (10 failures) -- those tests now explicitly
+    `delenv` all five SDK/CUDA env vars to stay hermetic.
+
 ## Host facts affecting later phases
 
 - ROCm metadata: `7.1.1`; `hipcc`: `7.1.52801-9999` (Clang 21.1.8).
