@@ -133,7 +133,13 @@ jobs:
             echo 'rem error propagation) unless DISTUTILS_USE_SDK=1 when the'
             echo 'rem VC env is already activated (run 50211438951).'
             echo 'set DISTUTILS_USE_SDK=1'
-            echo 'python -m build --wheel --no-isolation --outdir dist\\'
+            echo 'rem hipcc.exe resolves its child tools (clang, host cl/link)'
+            echo 'rem from the ROCm SDK env, which the TheRock rocm_sdk_devel'
+            echo 'rem pip package only exports via import-time path hooks; run'
+            echo 'rem the build in a process that imported it first, so ninja'
+            echo 'rem and hipcc inherit ROCM_PATH/HIP_PATH/PATH (run'
+            echo 'rem 50212190529: "CreateProcess failed" from hipcc.exe).'
+            echo 'python -c "import rocm_sdk_devel, subprocess, sys; print(''ROCM_PATH:'', rocm_sdk_devel.get_rocm_path()); sys.exit(subprocess.call([sys.executable, ''-m'', ''build'', ''--wheel'', ''--no-isolation'', ''--outdir'', ''dist'']))"'
             echo 'if errorlevel 1 exit /b 1'
           } > build_wheel.bat
           cat build_wheel.bat
