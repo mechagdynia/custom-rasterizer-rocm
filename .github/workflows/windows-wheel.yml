@@ -606,19 +606,20 @@ jobs:
           CUDA_VISIBLE_DEVICES: ""
         run: |
           python -m pip install --quiet pytest
-          # Point HIP_PATH/ROCM_PATH at the modular SDK installed under
-          # site-packages. pytest runs from the repo checkout, so
-          # `import custom_rasterizer_kernel` resolves to the source tree,
-          # whose _rocm_sdk_* sibling lookup resolves against the repo root
-          # (where those dirs do not exist). The env roots below are the
-          # supported fallback in _windows_dll_search_dirs() and let the
-          # amdhip64 resolvability check find site-packages/_rocm_sdk_core/bin.
-          SDK_CORE=$(python -c "import sysconfig, os; print(os.path.join(sysconfig.get_paths()['purelib'], '_rocm_sdk_core'))")
-          if [ -d "$SDK_CORE" ]; then
-            export HIP_PATH="$SDK_CORE"
-            export ROCM_PATH="$SDK_CORE"
-          fi
-          python -m pytest tests -v
+          # Run pytest from a neutral temp dir with the repo tests dir
+          # passed explicitly. From the repo checkout,
+          # `import custom_rasterizer_kernel` (via tests/conftest.py)
+          # resolves to the SOURCE tree, whose _rocm_sdk_* sibling lookup
+          # resolves against the repo root (dirs nonexistent), so the
+          # amdhip64 resolvability check fails (run 50393573595). From the
+          # temp dir the import resolves to the INSTALLED wheel in
+          # site-packages, where the modular SDK siblings exist.
+          # PYTHONPATH keeps the repo root importable so pytest's
+          # rootdir/conftest resolution still finds the repo.
+          REPO_DIR=$(pwd)
+          WORK_DIR=$(mktemp -d)
+          cd "$WORK_DIR"
+          PYTHONPATH="$REPO_DIR" python -m pytest "$REPO_DIR/tests" -v
 
       # Gate 2 (CI-side): clean-room install of the built wheel into a fresh
       # venv that has ONLY the ROCm torch (no build tools on PATH).
