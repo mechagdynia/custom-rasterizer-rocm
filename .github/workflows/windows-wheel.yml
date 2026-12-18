@@ -106,6 +106,30 @@ jobs:
 
       - name: Write build wrapper scripts
         run: |
+          # Debug: dump the modular TheRock SDK layout so the correct HIP
+          # root / device-lib path can be identified (runs 50216354239,
+          # 50292397190: hipcc/clang cannot find ROCm device library).
+          python - <<'PY'
+          import os
+          import sysconfig
+
+          purelib = sysconfig.get_paths()["purelib"]
+          for name in sorted(os.listdir(purelib)):
+              if name.startswith(("_rocm_sdk", "rocm_sdk")):
+                  base = os.path.join(purelib, name)
+                  if not os.path.isdir(base):
+                      continue
+                  print(name)
+                  for dirpath, dirnames, filenames in os.walk(base):
+                      depth = dirpath[len(base):].count(os.sep)
+                      if depth >= 2:
+                          dirnames[:] = []
+                          print("   ", dirpath[len(base) + 1:], "/",
+                                len(filenames), "files")
+                          continue
+                      print("   ", dirpath[len(base) + 1:], "/",
+                            len(filenames), "files")
+          PY
           # windows-latest ships VS Build Tools. The hipcc.exe launcher
           # spawns the MSVC host compiler (cl.exe/link.exe), which only
           # resolves inside a VS dev shell — without this the compile fails
