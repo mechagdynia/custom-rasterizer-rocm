@@ -196,14 +196,13 @@ jobs:
           # is missing.
           python - <<'PY'
           import os
+          import sysconfig
 
-          root = None
-          try:
-              import rocm_sdk_core
-
-              root = os.path.dirname(os.path.abspath(rocm_sdk_core.__file__))
-          except ImportError:
-              pass
+          # The install step seeds device libs into _rocm_sdk_core (the actual
+          # SDK tree with bin/hipcc), NOT the rocm_sdk_core Python package.
+          root = os.path.join(sysconfig.get_paths()["purelib"], "_rocm_sdk_core")
+          if not os.path.isdir(root):
+              root = None
 
           def has_device_lib(d):
               # The install step seeds clang's probe layout
