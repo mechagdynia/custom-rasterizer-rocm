@@ -66,13 +66,16 @@ jobs:
           # (repo.radeon.com/rocm/windows/rocm-rel-X.Y.Z/); the old
           # download.pytorch.org/whl/rocm index only carries manylinux wheels,
           # so plain "pip install torch" there resolves to a CPU-only wheel.
-          # The torch wheel declares a dependency on rocm==7.2.1 which only
-          # exists on this same index, so torch and the rocm_sdk_devel
-          # toolchain wheel must be installed together from the pinned URL.
+          # The torch wheel declares a dependency on rocm==7.2.1, whose only
+          # distribution is an sdist on this same AMD repo (PyPI's "rocm"
+          # 0.1.0 is an unrelated placeholder that breaks resolution). Pin
+          # that sdist as the "rocm" requirement so pip resolves the torch
+          # dependency locally instead of querying PyPI.
           ROCKM_WHEEL_INDEX="https://repo.radeon.com/rocm/windows/rocm-rel-7.2.1/"
           python -m pip install \
             "${ROCKM_WHEEL_INDEX}torch-2.9.1%2Brocm7.2.1-cp312-cp312-win_amd64.whl" \
-            "${ROCKM_WHEEL_INDEX}rocm_sdk_devel-7.2.1-py3-none-win_amd64.whl"
+            "${ROCKM_WHEEL_INDEX}rocm_sdk_devel-7.2.1-py3-none-win_amd64.whl" \
+            "rocm@${ROCKM_WHEEL_INDEX}rocm-7.2.1.tar.gz"
           python -m pip install pytest numpy opencv-python-headless Pillow pygltflib scipy pefile
           python -c "import torch; print('torch', torch.__version__, 'HIP:', torch.version.hip)"
           python -c "import torch; assert torch.version.hip is not None, 'installed torch is NOT a ROCm build; cannot build the win_amd64 HIP wheel'"
