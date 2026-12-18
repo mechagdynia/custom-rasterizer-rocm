@@ -104,7 +104,7 @@ jobs:
           sys.exit(0 if ok else 1)
           PY
 
-      - name: Build win_amd64 wheel (no build isolation)
+      - name: Write build wrapper scripts
         run: |
           # windows-latest ships VS Build Tools. The hipcc.exe launcher
           # spawns the MSVC host compiler (cl.exe/link.exe), which only
@@ -115,15 +115,38 @@ jobs:
           # `cmd /c "vcvarsall && set"` does NOT survive: bash converts
           # PATH entries to 8.3 short paths (C:\Program Files\... becomes
           # C:\Program~1\...), so cmd's vcvarsall can no longer resolve the
-          # toolchain and its env output lacks cl.exe (runs 50210221323 and
-          # 50210722263). Instead, generate a batch file that re-runs
-          # vcvarsall and the build inside the same cmd process.
+          # toolchain (runs 50210221323/50210722263). Instead, generate
+          # batch/python wrappers that re-run vcvarsall and the build
+          # inside the same cmd process.
           VS_PATH=$("C:/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe" \
             -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 \
             -property installationPath | tr -d '\r')
           echo "Visual Studio at: $VS_PATH"
           VCVARS_WIN="$(cygpath -w "$VS_PATH")\\VC\\Auxiliary\\Build\\vcvarsall.bat"
           test -f "$(cygpath -u "$VCVARS_WIN")" || { echo "::error::vcvarsall.bat not found at $VCVARS_WIN"; exit 1; }
+          # The TheRock rocm_sdk_devel pip package only exports ROCM_PATH/
+          # HIP_PATH and prepends its bin dir via import-time path hooks;
+          # run the build through a python wrapper that imports it first so
+          # ninja/hipcc children inherit the SDK env (run 50212190529:
+          # "CreateProcess failed" from hipcc.exe).
+          # Emit run_build.py from python: a shell heredoc would inherit the
+          # run-block indentation and produce invalid Python (the earlier
+          # `python -c` one-liner similarly lost its quotes through cmd, run
+          # 50213473957).
+          python - <<'PY'
+          wrapper = (
+              "import subprocess, sys\n"
+              "import rocm_sdk_devel\n"
+              "print('ROCM_PATH:', rocm_sdk_devel.get_rocm_path())\n"
+              "rc = subprocess.call([sys.executable, '-m', 'build', '--wheel', "
+              "'--no-isolation', '--outdir', 'dist'])\n"
+              "sys.exit(rc)\n"
+          )
+          with open("run_build.py", "w", newline="\n") as f:
+              f.write(wrapper)
+          PY
+          python -m py_compile run_build.py
+          cat run_build.py
           {
             echo '@echo off'
             printf 'call "%s" x64\r\n' "$VCVARS_WIN"
@@ -133,16 +156,13 @@ jobs:
             echo 'rem error propagation) unless DISTUTILS_USE_SDK=1 when the'
             echo 'rem VC env is already activated (run 50211438951).'
             echo 'set DISTUTILS_USE_SDK=1'
-            echo 'rem hipcc.exe resolves its child tools (clang, host cl/link)'
-            echo 'rem from the ROCm SDK env, which the TheRock rocm_sdk_devel'
-            echo 'rem pip package only exports via import-time path hooks; run'
-            echo 'rem the build in a process that imported it first, so ninja'
-            echo 'rem and hipcc inherit ROCM_PATH/HIP_PATH/PATH (run'
-            echo 'rem 50212190529: "CreateProcess failed" from hipcc.exe).'
-            echo 'python -c "import rocm_sdk_devel, subprocess, sys; print(''ROCM_PATH:'', rocm_sdk_devel.get_rocm_path()); sys.exit(subprocess.call([sys.executable, ''-m'', ''build'', ''--wheel'', ''--no-isolation'', ''--outdir'', ''dist'']))"'
+            echo 'python run_build.py'
             echo 'if errorlevel 1 exit /b 1'
           } > build_wheel.bat
           cat build_wheel.bat
+
+      - name: Build win_amd64 wheel (no build isolation)
+        run: |
           cmd //c build_wheel.bat
           BUILD_RC=$?
           test $BUILD_RC -eq 0 || { echo "::error::build failed (exit $BUILD_RC)"; exit 1; }
