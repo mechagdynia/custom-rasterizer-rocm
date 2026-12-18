@@ -124,35 +124,90 @@ jobs:
           echo "Visual Studio at: $VS_PATH"
           VCVARS_WIN="$(cygpath -w "$VS_PATH")\\VC\\Auxiliary\\Build\\vcvarsall.bat"
           test -f "$(cygpath -u "$VCVARS_WIN")" || { echo "::error::vcvarsall.bat not found at $VCVARS_WIN"; exit 1; }
-          # The TheRock rocm_sdk_devel pip package only exports ROCM_PATH/
-          # HIP_PATH and prepends its bin dir via import-time path hooks;
-          # run the build through a python wrapper that imports it first so
-          # ninja/hipcc children inherit the SDK env (run 50212190529:
-          # "CreateProcess failed" from hipcc.exe).
           # Emit run_build.py from python: a shell heredoc would inherit the
           # run-block indentation and produce invalid Python (the earlier
           # `python -c` one-liner similarly lost its quotes through cmd, run
           # 50213473957).
+          #
+          # hipcc.exe (pip-installed into the Python Scripts dir by
+          # rocm_sdk_devel) resolves its child tools (clang, clang-offload-
+          # bundler, host cl/link) relative to a HIP root discovered from
+          # HIP_PATH/ROCM_PATH/ROCM_HOME env vars — the import-time hooks do
+          # NOT set them on Windows (run 50214937819: ROCM_PATH None). Export
+          # the discovered SDK root here so every build child inherits it.
           python - <<'PY'
+          import os
+
+          try:
+              import _rocm_sdk_core
+
+              root = os.path.dirname(os.path.abspath(_rocm_sdk_core.__file__))
+          except ImportError:
+              root = None
+          if root is None:
+              try:
+                  import rocm_sdk_devel  # noqa: F401  (import-time hooks)
+
+                  root = os.environ.get("ROCM_PATH")
+              except ImportError:
+                  root = None
+          if root and os.path.isdir(os.path.join(root, "bin")):
+              os.environ["HIP_PATH"] = root
+              os.environ["ROCM_PATH"] = root
+              print("HIP/ROCM root:", root)
+          else:
+              # Fall back to scanning site-packages for the modular SDK.
+              import site
+              import sysconfig
+
+              candidates = []
+              for d in {site.getsitepackages(), sysconfig.get_paths()["purelib"]}:
+                  base = os.path.dirname(list(d)[0]) if d else None
+                  if base:
+                      candidates.append(base)
+              found = None
+              for base in candidates:
+                  for name in os.listdir(base):
+                      if name.startswith("_rocm_sdk_"):
+                          cand = os.path.join(base, name)
+                          if os.path.isdir(os.path.join(cand, "bin")):
+                              found = cand
+                              break
+                  if found:
+                      break
+              if found:
+                  os.environ["HIP_PATH"] = found
+                  os.environ["ROCM_PATH"] = found
+                  print("HIP/ROCM root (scanned):", found)
+              else:
+                  print("::warning::no ROCm SDK root found; hipcc may fail")
+
           wrapper = (
               "import os, subprocess, sys\n"
-              "import rocm_sdk_devel  # import-time path hooks set ROCM_PATH "
-              "etc.\n"
-              "print('ROCM_PATH:', os.environ.get('ROCM_PATH'), "
-              "os.environ.get('HIP_PATH'))\n"
+              "print('HIP_PATH:', os.environ.get('HIP_PATH'), "
+              "'ROCM_PATH:', os.environ.get('ROCM_PATH'))\n"
               "rc = subprocess.call([sys.executable, '-m', 'build', '--wheel', "
               "'--no-isolation', '--outdir', 'dist'])\n"
               "sys.exit(rc)\n"
           )
           with open("run_build.py", "w", newline="\n") as f:
               f.write(wrapper)
+          # Persist the SDK root for the batch wrapper too (setx would touch
+          # the user env; write a small env bat instead).
+          with open("rocm_env.bat", "w", newline="\r\n") as f:
+              f.write(
+                  "set HIP_PATH=%s\r\nset ROCM_PATH=%s\r\n"
+                  % (os.environ.get("HIP_PATH", ""), os.environ.get("ROCM_PATH", ""))
+              )
           PY
           python -m py_compile run_build.py
           cat run_build.py
+          cat rocm_env.bat
           {
             echo '@echo off'
             printf 'call "%s" x64\r\n' "$VCVARS_WIN"
             echo 'if errorlevel 1 exit /b 1'
+            echo 'call rocm_env.bat'
             echo 'where cl.exe || exit /b 1'
             echo 'rem torch cpp_extension raises UserWarning (fatal under -W'
             echo 'rem error propagation) unless DISTUTILS_USE_SDK=1 when the'
