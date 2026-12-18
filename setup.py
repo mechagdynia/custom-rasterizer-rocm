@@ -231,8 +231,12 @@ def _windows_host_flags() -> list[str]:
     ships with; ``/fp:precise`` pins IEEE-strict host rounding so the edge
     function rounds identically to the device compiler (whose contraction is
     disabled separately -- see ``_device_no_fma_flags``).
+
+    ``-D__HIP_PLATFORM_AMD__`` ensures the correct HIP-specific headers are
+    used instead of CUDA headers, avoiding MSVC/clang __host__/__device__
+    overload conflicts with math functions like isgreater.
     """
-    return ["/O2", "/fp:precise"]
+    return ["/O2", "/fp:precise", "-D__HIP_PLATFORM_AMD__"]
 
 
 def _windows_hip_sdk_dirs() -> dict[str, Path]:
