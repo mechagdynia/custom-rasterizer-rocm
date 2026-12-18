@@ -177,12 +177,23 @@ class TestWindowsHipSdkDirs:
         for env_var in ("HIP_PATH", "ROCM_PATH", "ROCM_HOME", "CUDA_PATH", "CUDA_HOME"):
             monkeypatch.delenv(env_var, raising=False)
         monkeypatch.setenv("ROCM_PATH", str(rocm_root))
+        # Isolate from a real site-packages modular SDK (Windows CI runner).
+        empty_purelib = tmp_path / "empty-purelib"
+        empty_purelib.mkdir()
+        monkeypatch.setattr(
+            setup_mod.sysconfig, "get_paths", lambda: {"purelib": str(empty_purelib)}
+        )
         dirs = setup_mod._windows_hip_sdk_dirs()
         assert dirs == {"bin": rocm_root / "bin"}
 
-    def test_missing_everything_returns_empty(self, monkeypatch):
+    def test_missing_everything_returns_empty(self, monkeypatch, tmp_path):
         for env_var in ("HIP_PATH", "ROCM_PATH", "ROCM_HOME", "CUDA_PATH", "CUDA_HOME"):
             monkeypatch.delenv(env_var, raising=False)
+        empty_purelib = tmp_path / "empty-purelib"
+        empty_purelib.mkdir()
+        monkeypatch.setattr(
+            setup_mod.sysconfig, "get_paths", lambda: {"purelib": str(empty_purelib)}
+        )
         assert setup_mod._windows_hip_sdk_dirs() == {}
 
     def test_env_roots_contribute_all_include_dirs(self, monkeypatch, tmp_path):
@@ -335,10 +346,17 @@ class TestSkipNative:
 
 
 class TestDeviceCompilerAvailable:
-    def test_linux_rocm_requires_hipcc_on_path(self, monkeypatch):
+    def test_linux_rocm_requires_hipcc_on_path(self, monkeypatch, tmp_path):
         monkeypatch.setattr(sys, "platform", "linux")
         for env_var in ("HIP_PATH", "ROCM_PATH", "ROCM_HOME", "CUDA_PATH", "CUDA_HOME"):
             monkeypatch.delenv(env_var, raising=False)
+        # Isolate the modular-SDK purelib fallback: point sysconfig at an
+        # empty tree so a real site-packages SDK cannot satisfy the check.
+        empty_purelib = tmp_path / "empty-purelib"
+        empty_purelib.mkdir()
+        monkeypatch.setattr(
+            setup_mod.sysconfig, "get_paths", lambda: {"purelib": str(empty_purelib)}
+        )
         monkeypatch.setattr(setup_mod.shutil, "which", lambda name: None)
         assert setup_mod._device_compiler_available(is_rocm=True) is False
         monkeypatch.setattr(
@@ -346,10 +364,15 @@ class TestDeviceCompilerAvailable:
         )
         assert setup_mod._device_compiler_available(is_rocm=True) is True
 
-    def test_linux_cuda_requires_nvcc_on_path(self, monkeypatch):
+    def test_linux_cuda_requires_nvcc_on_path(self, monkeypatch, tmp_path):
         monkeypatch.setattr(sys, "platform", "linux")
         for env_var in ("HIP_PATH", "ROCM_PATH", "ROCM_HOME", "CUDA_PATH", "CUDA_HOME"):
             monkeypatch.delenv(env_var, raising=False)
+        empty_purelib = tmp_path / "empty-purelib"
+        empty_purelib.mkdir()
+        monkeypatch.setattr(
+            setup_mod.sysconfig, "get_paths", lambda: {"purelib": str(empty_purelib)}
+        )
         monkeypatch.setattr(setup_mod.shutil, "which", lambda name: None)
         assert setup_mod._device_compiler_available(is_rocm=False) is False
         monkeypatch.setattr(
@@ -369,11 +392,16 @@ class TestDeviceCompilerAvailable:
         monkeypatch.setenv("HIP_PATH", str(hip_root))
         assert setup_mod._device_compiler_available(is_rocm=True) is True
 
-    def test_win32_without_any_sdk_returns_false(self, monkeypatch):
+    def test_win32_without_any_sdk_returns_false(self, monkeypatch, tmp_path):
         monkeypatch.setattr(setup_mod, "is_win32", True)
         monkeypatch.setattr(setup_mod.shutil, "which", lambda name: None)
         for env_var in ("HIP_PATH", "ROCM_PATH", "ROCM_HOME", "CUDA_PATH", "CUDA_HOME"):
             monkeypatch.delenv(env_var, raising=False)
+        empty_purelib = tmp_path / "empty-purelib"
+        empty_purelib.mkdir()
+        monkeypatch.setattr(
+            setup_mod.sysconfig, "get_paths", lambda: {"purelib": str(empty_purelib)}
+        )
         assert setup_mod._device_compiler_available(is_rocm=True) is False
         assert setup_mod._device_compiler_available(is_rocm=False) is False
 
@@ -413,6 +441,12 @@ def _load_package_init(fake_torch, tmp_path):
     def _import(name, globals=None, locals=None, fromlist=(), level=0):
         if name == "_C" and level == 1:
             return fake_c
+        if name == "rocm_sdk":
+            # The real rocm_sdk (installed next to torch in site-packages)
+            # must NOT be importable here: it would drag a real
+            # site-packages root into the otherwise fully synthetic search
+            # dirs and break the isolation assertions (CI run 50402457827).
+            raise ImportError(name)
         raise ImportError(name)
 
     # exec() resolves the package-relative `from . import _C` through the

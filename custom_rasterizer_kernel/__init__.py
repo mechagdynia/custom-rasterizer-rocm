@@ -103,9 +103,10 @@ def _windows_dll_search_dirs() -> list[Path]:
        libraries). This covers modular ROCm PyTorch wheels without any
        system-wide ROCm install. Candidate site-packages roots are
        derived from BOTH ``torch.__file__`` and this package's own
-       location, plus the importable ``rocm_sdk`` module root, so repo
-       checkouts and editable installs (where this package is NOT inside
-       site-packages) still find the SDK that sits next to torch.
+       location, plus the importable ``rocm_sdk`` aggregator's parent
+       directory, so repo checkouts and editable installs (where this
+       package is NOT inside site-packages) still find the SDK that sits
+       next to torch.
     3. The HIP SDK ``bin`` from ``HIP_PATH`` / ``ROCM_PATH`` / ``ROCM_HOME``
        (standard venv + system HIP SDK).
     4. The CUDA toolkit ``bin`` from ``CUDA_PATH`` / ``CUDA_HOME`` (CUDA
@@ -126,14 +127,17 @@ def _windows_dll_search_dirs() -> list[Path]:
         Path(torch.__file__).resolve().parent.parent,
         Path(__file__).resolve().parent.parent,
     ]
+    # TheRock also ships an importable rocm_sdk aggregator module inside
+    # site-packages (site-packages/rocm_sdk/__init__.py); the _rocm_sdk_*
+    # module dirs are its SIBLINGS, i.e. the parent of its package dir.
     try:
-        import rocm_sdk  # noqa: PLC0415 - optional, TheRock modular SDK
+        import rocm_sdk  # noqa: PLC0415 - optional
     except Exception:
         pass
     else:
         root = getattr(rocm_sdk, "__file__", None)
         if root:
-            roots.append(Path(root).resolve().parent)
+            roots.append(Path(root).resolve().parent.parent)
     seen: set[Path] = set()
     for root in roots:
         for module in ("_rocm_sdk_core", "_rocm_sdk_libraries", "_rocm_sdk_devel"):
