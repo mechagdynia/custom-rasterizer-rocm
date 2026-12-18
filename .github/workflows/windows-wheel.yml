@@ -92,15 +92,17 @@ jobs:
           import sysconfig
           import tarfile
 
-          # Locate the Windows devel tree (where hipcc.exe lives).
-          import rocm_sdk_devel  # noqa: F401  (import-time path hooks)
+          # Locate the Windows SDK tree (where hipcc.exe lives).
+          # The Windows index publishes rocm_sdk_core (which has bin/hipcc),
+          # but NOT the device bitcode. We seed that into the core tree.
+          import rocm_sdk_core  # noqa: F401  (import-time path hooks)
 
-          dev = os.path.join(sysconfig.get_paths()["purelib"], "_rocm_sdk_devel")
+          dev = os.path.join(sysconfig.get_paths()["purelib"], "_rocm_sdk_core")
           assert os.path.isdir(dev), dev
 
           # Extract amdgcn bitcode from the deb's data.tar.xz. The deb
           # stores it under opt/rocm-7.2.1/lib/llvm/lib/clang/<ver>/lib/
-          # amdgcn/bitcode; mirror that layout inside the devel tree.
+          # amdgcn/bitcode; mirror that layout inside the core tree.
           marker = "/lib/llvm/lib/clang/"
           src_root = None
           with tarfile.open("data.tar.xz") as tf:
@@ -194,8 +196,8 @@ jobs:
           # Windows (run 50214937819), and the Windows index ships no amdgcn
           # device bitcode, so hipcc/clang cannot locate the device library
           # on its own. The install step seeds clang's probe layout
-          # (lib/llvm/lib/clang/22/lib/amdgcn/bitcode) into the devel tree;
-          # point HIP_PATH/ROCM_PATH at that devel root so hipcc resolves
+          # (lib/llvm/lib/clang/22/lib/amdgcn/bitcode) into the core tree;
+          # point HIP_PATH/ROCM_PATH at that core root so hipcc resolves
           # its child tools and device libs, and fail fast if the bitcode
           # is missing.
           python - <<'PY'
@@ -203,9 +205,9 @@ jobs:
 
           root = None
           try:
-              import rocm_sdk_devel
+              import rocm_sdk_core
 
-              root = os.path.dirname(os.path.abspath(rocm_sdk_devel.__file__))
+              root = os.path.dirname(os.path.abspath(rocm_sdk_core.__file__))
           except ImportError:
               pass
 
