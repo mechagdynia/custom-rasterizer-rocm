@@ -62,24 +62,43 @@ jobs:
       - name: Install ROCm PyTorch (Windows) and build requirements
         run: |
           python -m pip install --upgrade pip "setuptools>=77" wheel build
-          # ROCm-enabled PyTorch for Windows (TheRock). Falls back to the
-          # default index if the +rocm index layout changes; the HIP check
-          # below fails loudly when a CPU-only wheel got installed instead.
-          python -m pip install torch --index-url https://download.pytorch.org/whl/rocm || \
-            python -m pip install torch
+          # ROCm-enabled PyTorch for Windows ships from AMD's TheRock repo
+          # (repo.radeon.com/rocm/windows/rocm-rel-X.Y.Z/); the old
+          # download.pytorch.org/whl/rocm index only carries manylinux wheels,
+          # so plain "pip install torch" there resolves to a CPU-only wheel.
+          # Pin the known-good TheRock release (torch 2.9.1+rocm7.2.1, cp312).
+          ROCKM_WHEEL_INDEX="https://repo.radeon.com/rocm/windows/rocm-rel-7.2.1/"
+          TORCH_WHL="torch-2.9.1%2Brocm7.2.1-cp312-cp312-win_amd64.whl"
+          python -m pip install "${ROCKM_WHEEL_INDEX}${TORCH_WHL}"
           python -m pip install pytest numpy opencv-python-headless Pillow pygltflib scipy pefile
           python -c "import torch; print('torch', torch.__version__, 'HIP:', torch.version.hip)"
           python -c "import torch; assert torch.version.hip is not None, 'installed torch is NOT a ROCm build; cannot build the win_amd64 HIP wheel'"
 
-      - name: Install Windows HIP SDK toolchain (rocm-sdk-devel via pip if available)
+      - name: Install Windows HIP SDK toolchain (TheRock rocm_sdk_devel)
         run: |
-          # Prefer the pip-installable TheRock modular SDK (ships hipcc.bat +
-          # HIP headers for Windows). If unavailable on this index, fall back
-          # to a system HIP SDK installed on the runner (HIP_PATH).
-          python -m pip install rocm-sdk-devel || echo "::warning::rocm-sdk-devel wheel not available on the index; relying on system HIP SDK"
+          # The pip-installable TheRock modular SDK (rocm_sdk_devel) ships
+          # hipcc + HIP headers for Windows. PyPI only carries a placeholder
+          # sdist; the real win_amd64 wheels live on AMD's TheRock repo next
+          # to the ROCm torch wheel (same release dir).
+          ROCKM_WHEEL_INDEX="https://repo.radeon.com/rocm/windows/rocm-rel-7.2.1/"
+          python -m pip install "${ROCKM_WHEEL_INDEX}rocm_sdk_devel-7.2.1-py3-none-win_amd64.whl" || \
+            echo "::warning::TheRock rocm_sdk_devel wheel unavailable; relying on system HIP SDK"
           python - <<'PY'
           import os, shutil, sys
           ok = shutil.which("hipcc") is not None
+          # rocm_sdk_devel installed via pip exposes its bin dir only after
+          # "import rocm_sdk_devel" (path hooks); also accept the env roots.
+          if not ok:
+              try:
+                  import rocm_sdk_devel  # noqa: F401
+                  ok = shutil.which("hipcc") is not None or any(
+                      os.path.isdir(os.path.join(p, "bin"))
+                      for p in (getattr(rocm_sdk_devel, "ROCM_PATH", None),
+                                os.environ.get("ROCM_PATH"))
+                      if p
+                  )
+              except ImportError:
+                  pass
           if not ok:
               for var in ("HIP_PATH", "ROCM_PATH", "ROCM_HOME"):
                   root = os.environ.get(var)
