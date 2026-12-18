@@ -264,9 +264,11 @@ Research performed on 2026-12-12 before changing the rasterizer sources.
      in `scripts/verify_windows_gpu.ps1`: it masked
      `HIP/ROCR/CUDA_VISIBLE_DEVICES` before running pytest, forcing the 5
      GPU parity tests to skip while asserting "0 skipped" -- the GPU must
-     stay visible for that gate (expected total is now 19 passed, 0
-     skipped: 7 CPU rasterizer + 5 HIP parity + 51 platform unit tests,
-     with the platform tests running from the repo checkout as before).
+     stay visible for that gate (the script now runs ONLY
+     `pytest tests/test_rasterizer.py` -- 12 passed, 0 skipped: 7 CPU
+     rasterizer + 5 HIP parity; test_platform_win32.py is CI-side Gate 3
+     territory, not on-hardware parity, so including it would inflate the
+     expected count to 63 and mix concerns).
 
 ## Host facts affecting later phases
 

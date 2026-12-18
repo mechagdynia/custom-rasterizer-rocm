@@ -12,8 +12,9 @@
          CI-built wheel (pass -WheelPath, or it downloads the latest
          windows-wheel.yml artifact is NOT automated -- download the .whl
          from the GitHub Actions run and pass its path).
-      3. Runs the full test suite: `pytest tests -v` must report
-         12 passed, 0 skipped (5 GPU parity tests must NOT skip).
+     3. Runs the rasterizer suite: `pytest tests/test_rasterizer.py -v`
+        must report 12 passed, 0 skipped (7 CPU + 5 GPU parity tests;
+        the parity tests must NOT skip).
       4. Asserts 0.0 max barycentric diff vs the C++ CPU reference and the
          identical face-index hash (ff6da2da...) on the 512x512 64x64
          sine-wave benchmark mesh (signed 64-bit atomicCAS z-buffer +
@@ -128,20 +129,21 @@ assert custom_rasterizer_kernel.__extension_file__ is not None
 }
 
 # ---------------------------------------------------------------------------
-# 3. Full test suite: 19 passed, 0 skipped
-#    (test_platform_win32.py = 51 + test_rasterizer.py = 12: 7 CPU + 5 HIP
-#    parity; the GPU must stay UNMASKED here -- masking HIP/ROCR/CUDA
-#    VISIBLE_DEVICES would force the parity tests to skip and this gate
-#    requires 0 skipped.)
+# 3. Rasterizer suite: 12 passed, 0 skipped
+#    (tests/test_rasterizer.py = 7 CPU + 5 HIP parity; the GPU must stay
+#    UNMASKED here -- masking HIP/ROCR/CUDA VISIBLE_DEVICES would force
+#    the parity tests to skip and this gate requires 0 skipped. Only this
+#    file is run: test_platform_win32.py is a CI-side unit-test module
+#    that exercises Gate 3 territory, not on-hardware parity.)
 # ---------------------------------------------------------------------------
-Invoke-Step "Gate 4: full pytest (must be 19 passed, 0 skipped)" {
+Invoke-Step "Gate 4: rasterizer pytest (must be 12 passed, 0 skipped)" {
     Push-Location $RepoRoot
     try {
         # GPU visible on purpose: the parity tests need the ROCm device.
-        $output = & $VenvPython -m pytest tests -v 2>&1 | Out-String
-        if ($output -notmatch "19 passed" -or $output -match "skipped") {
+        $output = & $VenvPython -m pytest tests/test_rasterizer.py -v 2>&1 | Out-String
+        if ($output -notmatch "12 passed" -or $output -match "skipped") {
             Write-Host $output
-            throw "expected '19 passed' with 0 skipped; got: $output"
+            throw "expected '12 passed' with 0 skipped; got: $output"
         }
         Write-Host $output
     } finally {
