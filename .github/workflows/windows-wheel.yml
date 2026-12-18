@@ -64,14 +64,12 @@ jobs:
           # pinned to the same repo via name@URL requirements; otherwise pip
           # queries PyPI and resolution fails.
           #
-          # The Windows TheRock index publishes NO amdgcn device bitcode
-          # (only rocm_sdk_core/devel/libraries_custom; run 50293142693
-          # layout dump), so clang fails with "cannot find ROCm device
-          # library" (runs 50216354239/50292397190). The bitcode lives in
-          # the Linux rocm-device-libs .deb (clang's amdgcn bitcode/*.bc:
-          # hip.bc, ockl.bc, oclc_*.bc, asanrtl.bc) — extract those into
-          # the Windows devel tree under lib/llvm/lib/clang/<ver>/lib/
-          # amdgcn/bitcode, which clang probes natively.
+          # clang does not probe rocm_sdk_core's lib/llvm/amdgcn/bitcode
+          # (TheRock's Windows-built device libs) natively, so it fails
+          # with "cannot find ROCm device library" (runs
+          # 50216354239/50292397190); the install step below copies them
+          # into the clang resource-dir probe path
+          # lib/llvm/lib/clang/<ver>/lib/amdgcn/bitcode.
           ROCKM_WHEEL_INDEX="https://repo.radeon.com/rocm/windows/rocm-rel-7.2.1/"
           python -m pip install \
             "${ROCKM_WHEEL_INDEX}torch-2.9.1%2Brocm7.2.1-cp312-cp312-win_amd64.whl" \
@@ -80,12 +78,6 @@ jobs:
             "rocm-sdk-core@${ROCKM_WHEEL_INDEX}rocm_sdk_core-7.2.1-py3-none-win_amd64.whl" \
             "rocm-sdk-libraries-custom@${ROCKM_WHEEL_INDEX}rocm_sdk_libraries_custom-7.2.1-py3-none-win_amd64.whl"
           python -m pip install pytest numpy opencv-python-headless Pillow pygltflib scipy pefile
-          # Fetch the Linux device-libs deb and extract the amdgcn bitcode
-          # into the Windows devel tree. The deb is a tiny (475 KB) ar
-          # archive; ubuntu runners have ar/tar/xz preinstalled.
-          DEB_URL="https://repo.radeon.com/rocm/apt/7.2.1/pool/main/r/rocm-device-libs7.2.1/rocm-device-libs7.2.1_1.0.0.70201-81~24.04_amd64.deb"
-          curl -sL "$DEB_URL" -o rocm-device-libs.deb
-          ar x rocm-device-libs.deb
           python - <<'PY'
           import os
           import shutil
@@ -93,40 +85,46 @@ jobs:
           import tarfile
 
           # Locate the Windows SDK tree (where hipcc.exe lives).
-          # The Windows index publishes rocm_sdk_core (which has bin/hipcc),
-          # but NOT the device bitcode. We seed that into the core tree.
           import rocm_sdk_core  # noqa: F401  (import-time path hooks)
 
           dev = os.path.join(sysconfig.get_paths()["purelib"], "_rocm_sdk_core")
           assert os.path.isdir(dev), dev
 
-          # Extract amdgcn bitcode from the deb's data.tar.xz. The deb
-          # stores it under opt/rocm-7.2.1/lib/llvm/lib/clang/<ver>/lib/
-          # amdgcn/bitcode; mirror that layout inside the core tree.
-          marker = "/lib/llvm/lib/clang/"
-          with tarfile.open("data.tar.xz") as tf:
-              members = [m for m in tf.getmembers()
-                         if m.isfile() and marker in m.name and "/amdgcn/" in m.name]
-              assert members, "amdgcn bitcode not found in deb"
-              print("deb amdgcn files:", len(members))
-              # Extract and copy in one pass: use tar member name (not filesystem
-              # path) to find the relative path after the marker.
-              for m in members:
-                  rel = m.name.split(marker, 1)[1]  # e.g. 22/lib/amdgcn/bitcode/x.bc
-                  dest = os.path.join(dev, "lib", "llvm", "lib", "clang", rel)
-                  os.makedirs(os.path.dirname(dest), exist_ok=True)
-                  # Extract to a temp file, then copy to final destination.
-                  with tf.extractfile(m) as src:
-                      with open(dest, "wb") as dst:
-                          shutil.copyfileobj(src, dst)
-              n = len(members)
-          print("copied", n, "device-lib files into", dev)
-          bc_dirs = [os.path.join(dp) for dp, dn, fns in os.walk(
-              os.path.join(dev, "lib", "llvm", "lib", "clang"))
-              if "amdgcn" in dp and "hip.bc" in fns]
-          assert bc_dirs, "hip.bc missing after extraction"
-          hipbc = os.path.join(bc_dirs[0], "hip.bc")
-          print("hip.bc present:", os.path.getsize(hipbc), "bytes at", hipbc)
+          # Seed the device bitcode into clang's amdgcn probe path
+          # (lib/llvm/lib/clang/<ver>/lib/amdgcn/bitcode). The core wheel
+          # ships TheRock's OWN Windows-built bitcode at
+          # lib/llvm/amdgcn/bitcode (71 .bc), which clang does not probe
+          # there -- and an earlier attempt seeded the Linux rocm-device-
+          # libs .deb instead, whose modules carry wchar_size=4 and break
+          # hipLink against Windows-compiled user code (wchar_size=2):
+          # "linking module flags 'wchar_size': IDs have conflicting
+          # values: 'i32 4' ... 'i32 2'" (run 50317109436). Copy the
+          # core wheel's own bitcode (verified wchar_size=2 via
+          # llvm-dis locally) into the probe path.
+          src_bc = os.path.join(dev, "lib", "llvm", "amdgcn", "bitcode")
+          assert os.path.isdir(src_bc), src_bc
+          dst_bc = None
+          copied = 0
+          for ver in sorted(os.listdir(os.path.join(dev, "lib", "llvm", "lib", "clang"))):
+              cand = os.path.join(dev, "lib", "llvm", "lib", "clang", ver)
+              if os.path.isdir(cand):
+                  dst_bc = os.path.join(cand, "lib", "amdgcn", "bitcode")
+                  break
+          assert dst_bc is not None, "clang resource version dir not found"
+          for name in sorted(os.listdir(src_bc)):
+              if not name.endswith(".bc"):
+                  continue
+              os.makedirs(dst_bc, exist_ok=True)
+              shutil.copyfile(os.path.join(src_bc, name),
+                              os.path.join(dst_bc, name))
+              copied += 1
+          assert copied >= 70, f"expected ~71 bitcode files, copied {copied}"
+          hipbc = os.path.join(dst_bc, "hip.bc")
+          ocml = os.path.join(dst_bc, "ocml.bc")
+          assert os.path.isfile(hipbc) and os.path.isfile(ocml)
+          print("seeded", copied, "device bitcode files into", dst_bc)
+          print("hip.bc:", os.path.getsize(hipbc), "bytes; ocml.bc:",
+                os.path.getsize(ocml), "bytes")
 
           # MSVC 14.4x+ (14.52 on this runner) exposes the C99 comparison
           # predicates (isgreater, isless, ...) as host+device constexpr
@@ -340,13 +338,13 @@ jobs:
           # 50213473957).
           #
           # The modular TheRock SDK does NOT export HIP_PATH/ROCM_PATH on
-          # Windows (run 50214937819), and the Windows index ships no amdgcn
-          # device bitcode, so hipcc/clang cannot locate the device library
-          # on its own. The install step seeds clang's probe layout
-          # (lib/llvm/lib/clang/22/lib/amdgcn/bitcode) into the core tree;
-          # point HIP_PATH/ROCM_PATH at that core root so hipcc resolves
-          # its child tools and device libs, and fail fast if the bitcode
-          # is missing.
+          # Windows (run 50214937819), and clang does not probe the core
+          # wheel's lib/llvm/amdgcn/bitcode on its own. The install step
+          # seeds clang's probe layout
+          # (lib/llvm/lib/clang/<ver>/lib/amdgcn/bitcode) into the core
+          # tree from the wheel's own bitcode; point HIP_PATH/ROCM_PATH at
+          # that core root so hipcc resolves its child tools and device
+          # libs, and fail fast if the bitcode is missing.
           python - <<'PY'
           import os
           import sysconfig

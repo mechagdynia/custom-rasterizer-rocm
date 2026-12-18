@@ -164,9 +164,24 @@ Research performed on 2026-12-12 before changing the rasterizer sources.
     and clang rejects overloading a host `__device__` builtin. The CI install
     step guards those declarations/definitions/re-exports with
     `#if !defined(_MSC_VER)` before building (same approach as
-    [gufo-org/gufo#775](https://github.com/gufo-org/gufo/pull/775)). The
-    device bitcode itself is also absent from the Windows index and is seeded
-    from the Linux `rocm-device-libs` .deb (clang amdgcn `*.bc` incl. hip.bc).
+    [gufo-org/gufo#775](https://github.com/gufo-org/gufo/pull/775)).
+15. **The `rocm_sdk_core` Windows wheel DOES ship amdgcn device bitcode —
+    but in a layout clang does not probe, and the Linux .deb substitute
+    breaks hipLink.** Verified locally (2026-12-18): the core wheel carries
+    71 TheRock Windows-built `.bc` files under
+    `_rocm_sdk_core/lib/llvm/amdgcn/bitcode/` (hip.bc, ocml.bc, ockl.bc,
+    oclc_*.bc, asanrtl.bc), but clang probes the resource-dir path
+    `lib/llvm/lib/clang/<ver>/lib/amdgcn/bitcode/` instead, hence the
+    earlier "cannot find ROCm device library" failures. Seeding that probe
+    path from the Linux `rocm-device-libs` .deb got past the lookup but
+    failed at hipLink: the Linux modules carry `wchar_size=4` (Linux ABI)
+    while Windows-compiled user code emits `wchar_size=2` (MSVC `wchar_t`
+    is 2 bytes) — `fatal error: cannot link module '': linking module flags
+    'wchar_size': IDs have conflicting values: 'i32 4' ... 'i32 2'`
+    (run 50317109436). `llvm-dis` on the core wheel's own hip.bc/ocml.bc
+    confirms `!"wchar_size", i32 2` — they are ABI-matched to Windows. The
+    CI install step now copies the core wheel's OWN bitcode into the probe
+    path (the .deb is no longer used).
 
 ## Host facts affecting later phases
 
