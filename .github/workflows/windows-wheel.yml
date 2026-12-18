@@ -127,6 +127,61 @@ jobs:
           assert bc_dirs, "hip.bc missing after extraction"
           hipbc = os.path.join(bc_dirs[0], "hip.bc")
           print("hip.bc present:", os.path.getsize(hipbc), "bytes at", hipbc)
+
+          # MSVC 14.4x+ (14.52 on this runner) exposes the C99 comparison
+          # predicates (isgreater, isless, ...) as host+device constexpr
+          # builtins that clang understands. The ROCm 7.2.1 clang resource
+          # headers unconditionally re-declare/re-define them as __device__,
+          # and clang rejects overloading a host __device__ builtin
+          # ("error: __device__ function 'isgreater' cannot overload
+          # __host__ __device__ function 'isgreater'"). The MSVC builtins
+          # already work on device, so guard the conflicting declarations
+          # and definitions with #if !defined(_MSC_VER). Same approach as
+          # gufo-org/gufo#775 (tools/windows/patch_sdk_math.py).
+          funcs = ["isgreater", "isgreaterequal", "isless",
+                   "islessequal", "islessgreater", "isunordered"]
+          include_root = os.path.join(dev, "lib", "llvm", "lib", "clang")
+
+          def guard_snippets(text, snippets):
+              """Guard snippets with #if !defined(_MSC_VER); returns new text."""
+              open_g = "#if !defined(_MSC_VER)  /* CI_MSVC_CMATH_PATCH */\n"
+              applied = 0
+              for s in snippets:
+                  if s not in text or open_g + s in text:
+                      continue
+                  text = text.replace(s, open_g + s + "#endif\n", 1)
+                  applied += 1
+              return text, applied
+
+          patched = 0
+
+          for dp, dn, fns in os.walk(include_root):
+              base = os.path.basename(dp)
+              if not (base.isdigit() or "include" in dp):
+                  continue
+              fwd = os.path.join(dp, "__clang_cuda_math_forward_declares.h")
+              cmath_h = os.path.join(dp, "__clang_hip_cmath.h")
+              if os.path.isfile(fwd):
+                  t = open(fwd, encoding="utf-8").read()
+                  decls = [f"__DEVICE__ bool {f}({ty}, {ty});\n"
+                           for f in funcs for ty in ("float", "double")]
+                  usings = [f"using ::{f};\n" for f in funcs]
+                  t, n = guard_snippets(t, decls + usings)
+                  patched += n
+                  open(fwd, "w", encoding="utf-8", newline="\n").write(t)
+              if os.path.isfile(cmath_h):
+                  t = open(cmath_h, encoding="utf-8").read()
+                  defs = [f"__DEVICE__ __CONSTEXPR__ bool {f}({ty} __x, {ty} __y) {{\n"
+                          f"  return __builtin_{f}(__x, __y);\n}}\n"
+                          for f in funcs for ty in ("float", "double")]
+                  # std-namespace re-exports fail once the declarations are
+                  # dropped; MSVC's <cmath> provides those names itself.
+                  usings = [f"using ::{f};\n" for f in funcs]
+                  t, n = guard_snippets(t, defs + usings)
+                  patched += n
+                  open(cmath_h, "w", encoding="utf-8", newline="\n").write(t)
+          print("MSVC cmath guard patches applied:", patched)
+          assert patched >= 30, f"expected >=30 guard patches, applied {patched}"
           PY
           python -c "import torch; print('torch', torch.__version__, 'HIP:', torch.version.hip)"
           python -c "import torch; assert torch.version.hip is not None, 'installed torch is NOT a ROCm build; cannot build the win_amd64 HIP wheel'"

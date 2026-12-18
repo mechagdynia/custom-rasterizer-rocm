@@ -231,12 +231,8 @@ def _windows_host_flags() -> list[str]:
     ships with; ``/fp:precise`` pins IEEE-strict host rounding so the edge
     function rounds identically to the device compiler (whose contraction is
     disabled separately -- see ``_device_no_fma_flags``).
-
-    ``-D__HIP_PLATFORM_AMD__`` ensures the correct HIP-specific headers are
-    used instead of CUDA headers, avoiding MSVC/clang __host__/__device__
-    overload conflicts with math functions like isgreater.
     """
-    return ["/O2", "/fp:precise", "-D__HIP_PLATFORM_AMD__"]
+    return ["/O2", "/fp:precise"]
 
 
 def _windows_hip_sdk_dirs() -> dict[str, Path]:
@@ -483,12 +479,7 @@ def _build_extension():
             # -ffp-contract=off is used without probing -- see
             # _device_no_fma_flags).
             cxx_flags = _windows_host_flags()
-            device_flags = [
-                "-O2",
-                "-D__HIP_PLATFORM_AMD__",
-                "-D__CUDA_NO_HALF_OPERATORS__",
-                "-D__CUDA_NO_HALF_CONVERSIONS__",
-            ] + _device_no_fma_flags()
+            device_flags = ["-O2"] + _device_no_fma_flags()
             extension_factory = CppExtension
             # Windows HIP SDK / CUDA toolkit / modular-SDK directories (no
             # RPATH: DLL search order is handled at runtime by
