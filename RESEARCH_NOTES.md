@@ -132,7 +132,17 @@ Research performed on 2026-12-12 before changing the rasterizer sources.
     overlap with core's), so the headers are found via `-I<HIP_PATH>/include`.
     `setup.py` additionally puts every discovered `_rocm_sdk_*/include` dir
     on the include path, not just `HIP_PATH/include`.
-13. **MSVC 14.4x+ conflicts with ROCm 7.2.1 clang HIP math headers.** The
+13. **The include-wall is iterative: torch's ATen HIP headers chain into
+    library headers too.** After `thrust/complex.h` was resolved (run
+    50312139670: compile advanced past `torch/headeronly/util/complex.h`),
+    the build failed at `torch/include/ATen/hip/HIPContextLight.h:9`:
+    `fatal error: 'hipsparse/hipsparse.h' file not found` -- the same
+    unextracted `_devel.tar` problem, next include subtree (`hipsparse/`,
+    `hipblas/`, `rocsparse/`, etc. all ship in the tar). The permanent fix
+    is to extract the FULL `_rocm_sdk_devel/include/` tree (1719 files,
+    zero overlap with core's `CL/`, `amd_comgr/`, `hip/`) instead of the
+    five selected subtrees.
+14. **MSVC 14.4x+ conflicts with ROCm 7.2.1 clang HIP math headers.** The
     windows-latest toolchain (VS 18 Enterprise, MSVC 14.52.37025) exposes the
     C99 comparison predicates (`isgreater`, `isless`, ...) as host+device
     constexpr builtins; ROCm's `__clang_cuda_math_forward_declares.h` and
