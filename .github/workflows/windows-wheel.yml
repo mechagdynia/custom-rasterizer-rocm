@@ -507,8 +507,13 @@ jobs:
             || { echo "::error::wheel built without the native _C*.pyd extension"; exit 1; }
           grep -F 'LICENSE.txt' wheel_contents.txt >/dev/null \
             || { echo "::error::LICENSE.txt missing from wheel"; exit 1; }
-          # No stray build artifacts or bundled torch/ROCm binaries.
-          if grep -E '\.(obj|pdb|exp|lib)$|/build/temp|torch/lib|rocm' wheel_contents.txt; then
+          # No stray build artifacts or bundled torch/ROCm binaries. The
+          # "rocm" alternative must match PATH SEGMENTS only (/rocm/,
+          # rocm\): the wheel's own dist-info dir
+          # (custom_rasterizer_rocm-*.dist-info) legitimately contains the
+          # substring and false-positived run 50386615789, whose wheel
+          # contents were otherwise clean.
+          if grep -E '\.(obj|pdb|exp|lib)$|/build/temp|torch/lib|(^|[ /\\])rocm([ /\\]|$)' wheel_contents.txt; then
             echo "::error::stray build artifacts or bundled torch/ROCm files in wheel"
             exit 1
           fi
