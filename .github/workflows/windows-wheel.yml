@@ -129,6 +129,10 @@ jobs:
             printf 'call "%s" x64\r\n' "$VCVARS_WIN"
             echo 'if errorlevel 1 exit /b 1'
             echo 'where cl.exe || exit /b 1'
+            echo 'rem torch cpp_extension raises UserWarning (fatal under -W'
+            echo 'rem error propagation) unless DISTUTILS_USE_SDK=1 when the'
+            echo 'rem VC env is already activated (run 50211438951).'
+            echo 'set DISTUTILS_USE_SDK=1'
             echo 'python -m build --wheel --no-isolation --outdir dist\\'
             echo 'if errorlevel 1 exit /b 1'
           } > build_wheel.bat
