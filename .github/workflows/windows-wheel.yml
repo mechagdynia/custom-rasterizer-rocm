@@ -50,45 +50,6 @@ jobs:
         with:
           python-version: ${{ github.event.inputs.python-version || '3.12' }}
 
-      - name: Set up MSVC developer environment (vcvarsall)
-        shell: bash
-        run: |
-          # windows-latest ships VS Build Tools. The hipcc.exe launcher
-          # spawns the MSVC host compiler (cl.exe/link.exe), which only
-          # resolves inside a VS dev shell — without this the compile fails
-          # with "CreateProcess failed: The system cannot find the file
-          # specified" even though vswhere finds the installation. Each
-          # workflow step is a fresh process, so capture the post-vcvarsall
-          # environment to a file and re-source it in the build step.
-          VS_PATH=$("C:/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe" \
-            -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 \
-            -property installationPath | tr -d '\r')
-          echo "Visual Studio at: $VS_PATH"
-          VCVARS_WIN="$(cygpath -w "$VS_PATH")\\VC\\Auxiliary\\Build\\vcvarsall.bat"
-          test -f "$(cygpath -u "$VCVARS_WIN")" || { echo "::error::vcvarsall.bat not found at $VCVARS_WIN"; exit 1; }
-          printf '@call "%s" x64 >nul\r\n@set\r\n' "$VCVARS_WIN" > dump_env.bat
-          cmd //c dump_env.bat | tr -d '\r' | grep -E '^(PATH|INCLUDE|LIB|LIBPATH)=' > msvc_env.txt
-          test -s msvc_env.txt || { echo "::error::failed to capture MSVC environment"; exit 1; }
-          rm -f dump_env.bat
-          grep -q '^PATH=' msvc_env.txt || { echo "::error::no PATH in captured env"; exit 1; }
-          echo "captured $(wc -l < msvc_env.txt) environment variables"
-          # Emit a shell-safe env file: values are single-quoted (with embedded
-          # single quotes escaped) so paths containing parentheses, spaces or
-          # semicolons survive the export. The build step sources this file
-          # directly — do NOT process-substitute raw KEY=VALUE lines, that
-          # breaks on unquoted '(' (run 50208018827).
-          python - <<'PY'
-          with open("msvc_env.txt", encoding="utf-8") as f, \
-               open("msvc_env.sh", "w", encoding="utf-8", newline="\n") as out:
-              for line in f:
-                  line = line.rstrip("\n")
-                  if "=" not in line:
-                      continue
-                  key, _, value = line.partition("=")
-                  out.write("export %s='%s'\n" % (key, value.replace("'", "'\\''")))
-          PY
-          test -s msvc_env.sh || { echo "::error::failed to emit msvc_env.sh"; exit 1; }
-
       - name: Install ROCm PyTorch + HIP SDK (Windows, TheRock)
         run: |
           python -m pip install --upgrade pip "setuptools>=77" wheel build
@@ -145,13 +106,36 @@ jobs:
 
       - name: Build win_amd64 wheel (no build isolation)
         run: |
-          # Re-enter the MSVC dev shell captured in the setup step so
-          # hipcc.exe can spawn cl.exe/link.exe (CreateProcess needs them
-          # on PATH; torch's cpp_extension only warns when cl is missing).
-          # msvc_env.sh contains shell-safe single-quoted export lines.
-          source msvc_env.sh
-          command -v cl.exe >/dev/null || { echo "::error::cl.exe still not on PATH after vcvarsall"; exit 1; }
-          python -m build --wheel --no-isolation --outdir dist/
+          # windows-latest ships VS Build Tools. The hipcc.exe launcher
+          # spawns the MSVC host compiler (cl.exe/link.exe), which only
+          # resolves inside a VS dev shell — without this the compile fails
+          # with "CreateProcess failed: The system cannot find the file
+          # specified" even though vswhere finds the installation. Each
+          # workflow step is a fresh process, and capturing the env via
+          # `cmd /c "vcvarsall && set"` does NOT survive: bash converts
+          # PATH entries to 8.3 short paths (C:\Program Files\... becomes
+          # C:\Program~1\...), so cmd's vcvarsall can no longer resolve the
+          # toolchain and its env output lacks cl.exe (runs 50210221323 and
+          # 50210722263). Instead, generate a batch file that re-runs
+          # vcvarsall and the build inside the same cmd process.
+          VS_PATH=$("C:/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe" \
+            -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 \
+            -property installationPath | tr -d '\r')
+          echo "Visual Studio at: $VS_PATH"
+          VCVARS_WIN="$(cygpath -w "$VS_PATH")\\VC\\Auxiliary\\Build\\vcvarsall.bat"
+          test -f "$(cygpath -u "$VCVARS_WIN")" || { echo "::error::vcvarsall.bat not found at $VCVARS_WIN"; exit 1; }
+          {
+            echo '@echo off'
+            printf 'call "%s" x64\r\n' "$VCVARS_WIN"
+            echo 'if errorlevel 1 exit /b 1'
+            echo 'where cl.exe || exit /b 1'
+            echo 'python -m build --wheel --no-isolation --outdir dist\\'
+            echo 'if errorlevel 1 exit /b 1'
+          } > build_wheel.bat
+          cat build_wheel.bat
+          cmd //c build_wheel.bat
+          BUILD_RC=$?
+          test $BUILD_RC -eq 0 || { echo "::error::build failed (exit $BUILD_RC)"; exit 1; }
           WHEEL=$(ls dist/custom_rasterizer_rocm-*-win_amd64.whl)
           echo "Built: $WHEEL"
           python -m zipfile -l "$WHEEL" | head -20
