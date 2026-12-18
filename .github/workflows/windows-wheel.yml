@@ -524,56 +524,64 @@ jobs:
       - name: Gate 1 - _C.pyd DLL dependency audit (pefile)
         run: |
           WHEEL=$(ls dist/custom_rasterizer_rocm-*-win_amd64.whl)
-          python -m pip install --quiet pefile
+          # Pin pefile to the version verified working in earlier runs:
+          # current pefile calls len() on the data argument and crashes on
+          # BytesIO ("TypeError: object of type '_io.BytesIO' has no len()",
+          # run 50387762929). 2023.2.7 accepts raw bytes.
+          python -m pip install --quiet 'pefile==2023.2.7'
           python - <<'PY'
-          import glob, io, sys, zipfile
+          import glob, sys, zipfile
           import pefile
 
           wheel = glob.glob("dist/custom_rasterizer_rocm-*-win_amd64.whl")[0]
           with zipfile.ZipFile(wheel) as zf:
-              pyd_names = [n for n in zf.namelist() if n.endswith(".pyd")]
+              names = zf.namelist()
+              pyd_names = [n for n in names if n.endswith(".pyd")]
               assert pyd_names, "no .pyd in wheel"
-              data = zf.read(pyd_names[0])
-          pe = pefile.PE(data=io.BytesIO(data), fast_load=True)
-          pe.parse_data_directories(directories=[pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_IMPORT"]])
-          imports = sorted(e.dll.decode().lower() for e in getattr(pe, "DIRECTORY_ENTRY_IMPORT", []))
-          print("Imported DLLs:", imports)
+              pyd_blobs = [(n, zf.read(n)) for n in pyd_names]
           failures = []
-          for dll in imports:
-              if dll.endswith("d.dll") and dll not in ("kernel32.dll",):
-                  # debug CRT (e.g. vcruntime140d.dll, msvcp140d.dll) must not
-                  # be referenced by a release wheel
-                  if dll.startswith(("vcruntime", "msvcp", "ucrtbase")):
-                      failures.append(f"debug CRT dependency: {dll}")
           # No torch/ROCm runtime DLLs may be BUNDLED inside the wheel; they
           # are resolved from the installed torch / ROCm SDK at runtime via
           # os.add_dll_directory (shipping copies would fork runtime state).
-          bundled = [n for n in pyd_names if n.lower().endswith(".dll")]
+          bundled = [n for n in names if n.lower().endswith(".dll")]
           if bundled:
               failures.append(f"bundled DLLs in wheel: {bundled}")
-          # clang-cl host-build audit: the pyd must NOT import the c10
-          # inheriting-ctor dllimport stub (??0ValueError@c10@@...) that
-          # cl.exe references but clang-cl-built c10.lib/c10.dll lack
-          # (llvm/llvm-project#174204, TheRock#2733: LNK2001).
-          imported_symbols = []
-          for entry in getattr(pe, "DIRECTORY_ENTRY_IMPORT", []):
-              for imp in entry.imports:
-                  if imp.name:
-                      imported_symbols.append(imp.name.decode("latin-1"))
-          bad_syms = [s for s in imported_symbols if "??0ValueError@c10@@" in s]
-          if bad_syms:
-              failures.append(f"pyd imports the c10 ValueError ctor stub: {bad_syms}")
-          # Absolute build-machine paths must never appear in the import table
-          # or (checked below) in the debug directory.
-          blob = data.decode("latin-1", errors="ignore")
-          for token in ("D:\\a\\", "C:\\actions-runner", "/build/temp"):
-              if token in blob:
-                  failures.append(f"absolute build path leaked into pyd: {token}")
+          for name, data in pyd_blobs:
+              pe = pefile.PE(data=data, fast_load=True)
+              pe.parse_data_directories(
+                  directories=[pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_IMPORT"]])
+              imports = sorted(e.dll.decode().lower()
+                               for e in getattr(pe, "DIRECTORY_ENTRY_IMPORT", []))
+              print(name, "imported DLLs:", imports)
+              for dll in imports:
+                  if dll.endswith("d.dll") and dll not in ("kernel32.dll",):
+                      # debug CRT (e.g. vcruntime140d.dll, msvcp140d.dll)
+                      # must not be referenced by a release wheel
+                      if dll.startswith(("vcruntime", "msvcp", "ucrtbase")):
+                          failures.append(f"debug CRT dependency in {name}: {dll}")
+              # clang-cl host-build audit: the pyd must NOT import the c10
+              # inheriting-ctor dllimport stub (??0ValueError@c10@@...) that
+              # cl.exe references but clang-cl-built c10.lib/c10.dll lack
+              # (llvm/llvm-project#174204, TheRock#2733: LNK2001).
+              imported_symbols = []
+              for entry in getattr(pe, "DIRECTORY_ENTRY_IMPORT", []):
+                  for imp in entry.imports:
+                      if imp.name:
+                          imported_symbols.append(imp.name.decode("latin-1"))
+              bad_syms = [s for s in imported_symbols if "??0ValueError@c10@@" in s]
+              if bad_syms:
+                  failures.append(f"{name} imports the c10 ValueError ctor stub: {bad_syms}")
+              # Absolute build-machine paths must never appear in the binary.
+              blob = data.decode("latin-1", errors="ignore")
+              for token in ("D:\\a\\", "C:\\actions-runner", "/build/temp"):
+                  if token in blob:
+                      failures.append(f"absolute build path leaked into {name}: {token}")
           if failures:
               print("::error::" + "; ".join(failures))
               sys.exit(1)
           print("OK: no debug CRT deps, no c10 ValueError ctor import, no "
-                "bundled DLLs, no absolute build paths in", pyd_names[0])
+                "bundled DLLs, no absolute build paths in",
+                [n for n, _ in pyd_blobs])
           PY
 
       # Gate 3: CPU + mocked-win32 unit tests (GPU parity tests skip by design
