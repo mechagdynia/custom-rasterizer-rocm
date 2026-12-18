@@ -483,7 +483,12 @@ def _build_extension():
             # -ffp-contract=off is used without probing -- see
             # _device_no_fma_flags).
             cxx_flags = _windows_host_flags()
-            device_flags = ["-O2", "-D__HIP_PLATFORM_AMD__"] + _device_no_fma_flags()
+            device_flags = [
+                "-O2",
+                "-D__HIP_PLATFORM_AMD__",
+                "-D__CUDA_NO_HALF_OPERATORS__",
+                "-D__CUDA_NO_HALF_CONVERSIONS__",
+            ] + _device_no_fma_flags()
             extension_factory = CppExtension
             # Windows HIP SDK / CUDA toolkit / modular-SDK directories (no
             # RPATH: DLL search order is handled at runtime by
