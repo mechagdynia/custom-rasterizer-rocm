@@ -607,6 +607,13 @@ class TestWindowsDllRegistration:
         namespace, _ = _load_package_init(torch_stub, tmp_path)
         monkeypatch.setattr(sys, "platform", "win32")
         monkeypatch.setattr("shutil.which", lambda name: None)
+        # The real site-packages (torch + modular SDK) must not be visible
+        # to the search dirs on CI hosts that genuinely have the SDK
+        # installed (run 50403677022: the check found the real
+        # amdhip64_7.dll and DID NOT RAISE). Replace the search-dir list
+        # with synthetic missing paths only. The check function's globals
+        # are the exec namespace returned by the harness.
+        namespace["_windows_dll_search_dirs"] = lambda: [tmp_path / "missing-torch-lib"]
         with pytest.raises(ImportError, match="amdhip64.dll could not be resolved"):
             namespace["_check_amdhip64_resolvable"]()
 
