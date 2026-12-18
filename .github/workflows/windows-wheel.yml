@@ -135,9 +135,11 @@ jobs:
           # 50213473957).
           python - <<'PY'
           wrapper = (
-              "import subprocess, sys\n"
-              "import rocm_sdk_devel\n"
-              "print('ROCM_PATH:', rocm_sdk_devel.get_rocm_path())\n"
+              "import os, subprocess, sys\n"
+              "import rocm_sdk_devel  # import-time path hooks set ROCM_PATH "
+              "etc.\n"
+              "print('ROCM_PATH:', os.environ.get('ROCM_PATH'), "
+              "os.environ.get('HIP_PATH'))\n"
               "rc = subprocess.call([sys.executable, '-m', 'build', '--wheel', "
               "'--no-isolation', '--outdir', 'dist'])\n"
               "sys.exit(rc)\n"
