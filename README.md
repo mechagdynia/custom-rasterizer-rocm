@@ -98,6 +98,20 @@ pip install custom-rasterizer-rocm
 The wheel's `torch>=2.5` dependency is satisfied by any ROCm/CUDA torch
 build, so pip does not upgrade an existing ROCm torch installation.
 
+### Prebuilt wheels (Windows x86_64, experimental)
+
+**EXPERIMENTAL**: Windows `win_amd64` wheels are available as GitHub pre-releases for community testing. These wheels are CI-built but **unverified on physical Windows AMD GPU hardware**.
+
+To test the experimental Windows wheel (requires Python 3.12 and ROCm 7.2.1 from TheRock):
+
+```bash
+pip install --no-deps https://github.com/mechagdynia/custom-rasterizer-rocm/releases/download/v0.1.1-win-exp1/custom_rasterizer_rocm-0.1.1-cp312-cp312-win_amd64.whl
+```
+
+If you have a compatible AMD GPU (RDNA2/3/4: `gfx1030` through `gfx1201`) on Windows, please [run the verification script](https://github.com/mechagdynia/custom-rasterizer-rocm/issues/4) and report your results in [Issue #4](https://github.com/mechagdynia/custom-rasterizer-rocm/issues/4).
+
+**Note**: Windows wheels are NOT published to PyPI until hardware verification is complete. See the [v0.1.1-win-exp1 release](https://github.com/mechagdynia/custom-rasterizer-rocm/releases/tag/v0.1.1-win-exp1) for known issues (e.g., Windows 11 Smart App Control).
+
 ### Source builds
 
 Building from source requires the ROCm HIP compiler (`hipcc`, e.g. the
