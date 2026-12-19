@@ -1,6 +1,7 @@
 # Build artifacts
 build/
 dist/
+dist-win-ci/
 *.egg-info/
 *.so
 *.o

@@ -25,10 +25,16 @@ then (3) imports and re-exports the ``_C`` extension.
 
 On Windows (``sys.platform == "win32"``) there is no ``RTLD_GLOBAL`` /
 ld.so machinery: DLL resolution goes through the process DLL search path.
-The wrapper instead registers the torch ``lib`` directory plus the HIP SDK
-``bin`` and CUDA ``bin`` directories with ``os.add_dll_directory`` before
-importing ``_C``, so ``amdhip64.dll``, ``torch_hip.dll`` and their transitive
-dependencies resolve without touching ``PATH``.
+The wrapper instead registers, via ``os.add_dll_directory``, the torch
+``lib`` directory, the sibling TheRock modular ROCm SDK ``bin``/``lib``
+directories (``_rocm_sdk_core`` etc. -- covers modular ROCm PyTorch wheels
+and ``ComfyUI_windows_portable`` embedded-Python layouts with no
+system-wide ROCm), plus the HIP SDK ``bin`` (``HIP_PATH``/``ROCM_PATH``/
+``ROCM_HOME``) and CUDA toolkit ``bin`` (``CUDA_PATH``/``CUDA_HOME``) when
+present, before importing ``_C``. Missing directories are skipped without
+raising; if ``amdhip64.dll`` still cannot be resolved on a ROCm build, an
+actionable ``ImportError`` is raised instead of a bare
+``DLL load failed while importing _C``.
 """
 
 from __future__ import annotations
@@ -86,11 +92,61 @@ def _preload_rocm_openblas() -> None:
 def _windows_dll_search_dirs() -> list[Path]:
     """Collect the DLL directories that must be registered on win32.
 
-    ``torch/lib`` always (torch_hip.dll, c10_hip.dll and their dependencies),
-    plus the HIP SDK ``bin`` (``HIP_PATH``, ``ROCM_PATH``/``ROCM_HOME``) and
-    CUDA toolkit ``bin`` (``CUDA_PATH``/``CUDA_HOME``) when present.
+    Search order (first hit wins for each distinct DLL):
+
+    1. ``torch/lib`` -- always (torch_hip.dll, c10_hip.dll and their
+       dependencies; present in every ROCm/CUDA torch wheel).
+    2. The TheRock modular ROCm SDK directories installed as siblings of
+       site-packages (``_rocm_sdk_core/bin`` and ``_rocm_sdk_core/lib`` --
+       on Windows the modular SDK ships ``amdhip64.dll`` under both; the
+       ``lib`` entry covers layouts where the DLL sits next to the import
+       libraries). This covers modular ROCm PyTorch wheels without any
+       system-wide ROCm install. Candidate site-packages roots are
+       derived from BOTH ``torch.__file__`` and this package's own
+       location, plus the importable ``rocm_sdk`` aggregator's parent
+       directory, so repo checkouts and editable installs (where this
+       package is NOT inside site-packages) still find the SDK that sits
+       next to torch.
+    3. The HIP SDK ``bin`` from ``HIP_PATH`` / ``ROCM_PATH`` / ``ROCM_HOME``
+       (standard venv + system HIP SDK).
+    4. The CUDA toolkit ``bin`` from ``CUDA_PATH`` / ``CUDA_HOME`` (CUDA
+       compatibility builds).
+
+    ``ComfyUI_windows_portable`` layouts are covered by (1) and (2): the
+    embedded Python's site-packages carries the ROCm torch wheel and (when
+    present) the modular SDK module wheels, with no ``HIP_PATH`` set and no
+    system-wide ROCm. Missing or unset entries are skipped without raising.
     """
     directories: list[Path] = [Path(torch.__file__).resolve().parent / "lib"]
+
+    # Candidate site-packages roots: torch's own location (torch/lib's
+    # parent) and this package's location. They coincide in a normal
+    # install but differ for repo checkouts / editable installs, where
+    # torch and the modular SDK still live in site-packages.
+    roots = [
+        Path(torch.__file__).resolve().parent.parent,
+        Path(__file__).resolve().parent.parent,
+    ]
+    # TheRock also ships an importable rocm_sdk aggregator module inside
+    # site-packages (site-packages/rocm_sdk/__init__.py); the _rocm_sdk_*
+    # module dirs are its SIBLINGS, i.e. the parent of its package dir.
+    try:
+        import rocm_sdk  # noqa: PLC0415 - optional
+    except Exception:
+        pass
+    else:
+        root = getattr(rocm_sdk, "__file__", None)
+        if root:
+            roots.append(Path(root).resolve().parent.parent)
+    seen: set[Path] = set()
+    for root in roots:
+        for module in ("_rocm_sdk_core", "_rocm_sdk_libraries", "_rocm_sdk_devel"):
+            for sub in ("bin", "lib"):
+                candidate = root / module / sub
+                if candidate not in seen:
+                    seen.add(candidate)
+                    directories.append(candidate)
+
     for env_var in ("HIP_PATH", "ROCM_PATH", "ROCM_HOME"):
         raw = os.environ.get(env_var)
         if raw:
@@ -109,17 +165,59 @@ def _register_windows_dll_dirs() -> None:
     replacement for editing ``PATH``: each registered directory is searched
     when ``_C.pyd`` and its dependencies (amdhip64.dll, torch_hip.dll, ...)
     are loaded. The returned handles are kept for the process lifetime.
+
+    Directories that do not exist are skipped silently; an ``OSError`` from
+    ``os.add_dll_directory`` itself (e.g. a path that vanished between the
+    check and the call, or a non-directory entry) is likewise non-fatal --
+    the loader may still resolve the DLLs from ``PATH`` or a later
+    directory.
     """
     for directory in _windows_dll_search_dirs():
-        if not directory.is_dir():
-            continue
         try:
+            if not directory.is_dir():
+                continue
             handle = os.add_dll_directory(str(directory))
         except (OSError, AttributeError):
-            # Missing directory or platform without the API: not fatal.
+            # Missing/unreadable directory or platform without the API:
+            # not fatal.
             continue
         if handle is not None:
             _DLL_DIRECTORY_HANDLES.append(handle)
+
+
+def _check_amdhip64_resolvable() -> None:
+    """Emit an actionable diagnostic when amdhip64.dll cannot be resolved.
+
+    Runs before the ``_C`` import. If neither ``PATH`` nor the registered
+    DLL directories provide ``amdhip64.dll`` (or its versioned spelling on
+    some SDK layouts), the import of ``_C`` would fail with a bare
+    ``DLL load failed while importing _C``; this helper instead raises an
+    ``ImportError`` explaining the supported fixes. Never raises when the
+    DLL is present or when running on a non-win32 platform.
+    """
+    if sys.platform != "win32":
+        return
+    import shutil as _shutil
+
+    found = _shutil.which("amdhip64.dll") or _shutil.which("amdhip64_6.dll")
+    if found:
+        return
+    for directory in _windows_dll_search_dirs():
+        try:
+            if directory.is_dir() and (
+                (directory / "amdhip64.dll").is_file()
+                or any(directory.glob("amdhip64*.dll"))
+            ):
+                return
+        except OSError:
+            continue
+    raise ImportError(
+        "custom_rasterizer_kernel: amdhip64.dll could not be resolved. "
+        "Install a ROCm-enabled PyTorch build (which ships the HIP runtime "
+        "in torch/lib), or the ROCm/HIP SDK for Windows (sets HIP_PATH). "
+        f"Registered DLL directories: "
+        f"{[str(d) for d in _windows_dll_search_dirs()]}"
+    )
 
 
 def _initialise_rocm_runtime() -> None:
@@ -128,6 +226,11 @@ def _initialise_rocm_runtime() -> None:
         # Done unconditionally (also for CPU-only CUDA-on-Windows builds)
         # because torch/lib may still be needed by the extension.
         _register_windows_dll_dirs()
+        if getattr(torch.version, "hip", None) is not None:
+            # Fail with an actionable message instead of a bare
+            # "DLL load failed while importing _C" when the HIP runtime is
+            # genuinely absent.
+            _check_amdhip64_resolvable()
     if getattr(torch.version, "hip", None) is None:
         return
     # Trigger PyTorch's own rocm_sdk runtime initialisation. Safe on

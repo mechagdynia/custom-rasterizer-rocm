@@ -60,9 +60,15 @@ bit-identical to the C++ CPU reference on tested hardware.
 
 - Linux with a ROCm-enabled PyTorch build (`torch.version.hip is not None`),
   or a CUDA-enabled PyTorch for the compatibility build.
+- Windows (`win_amd64`) with the AMD HIP SDK for Windows or the ROCm/HIP
+  PyTorch wheels (TheRock modular SDK) -- **EXPERIMENTAL (unverified on
+  hardware)**: the Windows build/runtime path is implemented and CI-built,
+  but on-GPU parity has only been verified on Linux ROCm (`gfx1201`) so
+  far. `win_amd64` wheels are NOT published to PyPI until
+  `scripts/verify_windows_gpu.ps1` passes on a real RDNA2/3/4 GPU.
 - An AMD GPU from the RDNA2, RDNA3, or RDNA4 families (`gfx1030` through
-  `gfx1201`) for the native HIP kernels (tested on `gfx1201`; default
-  fallback build targets are `gfx1100;gfx1200;gfx1201`).
+  `gfx1201`) for the native HIP kernels (tested on `gfx1201`; portable
+  wheel fallback build targets are `gfx1030;gfx1100;gfx1101;gfx1102;gfx1200;gfx1201`).
 - Python 3.10-3.14 (see the compatibility matrix below).
 
 ## Installation
@@ -101,6 +107,45 @@ build sees the installed torch:
 ```bash
 pip install --no-build-isolation .
 ```
+
+On Windows, install the HIP SDK for Windows (or the TheRock
+`rocm-sdk-devel` wheel) plus a ROCm-enabled PyTorch build, then:
+(Note: with the ROCm 7.2.1 TheRock Windows wheels the headers are split
+across module wheels -- torch's HIP headers chain into `thrust/complex.h`
+and `hipsparse/hipsparse.h`, which ship inside `rocm-sdk-devel`'s
+`_devel.tar` payload that pip never extracts, while the HIP runtime
+headers ship in `rocm-sdk-core`. The Windows CI workflow extracts the
+full devel `include/` tree and the math-library `*.lib` import libs from
+`_devel.tar` into the core tree (zero file overlap; `amdhip64.lib`
+already ships in core) before building, and `setup.py` puts every
+discovered `_rocm_sdk_*/include` dir on the include path automatically.
+AMD's Windows PyTorch is itself clang-cl-built and its `c10.lib` is
+missing the inherited `c10::ValueError` constructor export that MSVC
+`cl.exe` expects -- `llvm/llvm-project#174204` /
+`ROCm/TheRock#2733` -- so the extension must be compiled with ROCm's own
+`clang-cl.exe` instead: activate the VS x64 environment (vcvarsall),
+prepend the SDK's `lib\llvm\bin` to `PATH`, set `CC`/`CXX` to
+`clang-cl` with `DISTUTILS_USE_SDK=1`, and keep `ninja` on `PATH`
+(torch's `cpp_extension` only honours `CC`/`CXX` on the ninja path).
+
+Troubleshooting: the CI-built `cp312` wheels pair with the ROCm 7.2.1
+torch stack; on Windows 11 with Smart App Control enabled, unsigned
+TheRock DLLs (e.g. `amdhip64_7.dll`) can fail to load with
+`OSError: [WinError 4551]` -- turn Smart App Control off or allow the
+DLL to verify it.)
+
+```powershell
+$env:PYTORCH_ROCM_ARCH = "gfx1030;gfx1100;gfx1101;gfx1102;gfx1200;gfx1201"
+# Use ROCm's clang-cl as the host compiler (see note above).
+$env:PATH = "$env:HIP_PATH\lib\llvm\bin;$env:PATH"
+$env:CC = "clang-cl"; $env:CXX = "clang-cl"; $env:DISTUTILS_USE_SDK = "1"
+pip install --no-build-isolation .
+```
+
+Setting `PYTORCH_ROCM_ARCH` is also the documented workaround for the
+broken `offload-arch.exe` launchers shipped in some Windows ROCm portable
+distributions (`ComfyUI_windows_portable`): when the variable is set, the
+build never invokes the GPU architecture auto-detection path.
 
 To force a source build even when a prebuilt wheel exists (for example to
 target your own GPU architectures):

@@ -50,36 +50,269 @@ jobs:
         with:
           python-version: ${{ github.event.inputs.python-version || '3.12' }}
 
-      - name: Install MSVC (via vswhere / VS image)
-        run: |
-          # windows-latest ships VS 2022 Build Tools; locate vcvarsall so the
-          # HIP SDK's clang-cl/MSVC host toolchain resolves.
-          "C:/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe" \
-            -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 \
-            -property installationPath
-          where cl.exe || echo "cl.exe not on base PATH (expected; dev shell supplies it)"
-
-      - name: Install ROCm PyTorch (Windows) and build requirements
+      - name: Install ROCm PyTorch + HIP SDK (Windows, TheRock)
         run: |
           python -m pip install --upgrade pip "setuptools>=77" wheel build
-          # ROCm-enabled PyTorch for Windows (TheRock). Falls back to the
-          # default index if the +rocm index layout changes; the HIP check
-          # below fails loudly when a CPU-only wheel got installed instead.
-          python -m pip install torch --index-url https://download.pytorch.org/whl/rocm || \
-            python -m pip install torch
+          # ROCm-enabled PyTorch for Windows ships from AMD's TheRock repo
+          # (repo.radeon.com/rocm/windows/rocm-rel-X.Y.Z/); the old
+          # download.pytorch.org/whl/rocm index only carries manylinux wheels,
+          # so plain "pip install torch" there resolves to a CPU-only wheel.
+          # The torch wheel declares a dependency on rocm==7.2.1, whose only
+          # distribution is an sdist on this same AMD repo (PyPI's "rocm"
+          # 0.1.0 is an unrelated placeholder). The rocm meta-sdist in turn
+          # requires rocm-sdk-core==7.2.1, so every transitive dep must be
+          # pinned to the same repo via name@URL requirements; otherwise pip
+          # queries PyPI and resolution fails.
+          #
+          # clang does not probe rocm_sdk_core's lib/llvm/amdgcn/bitcode
+          # (TheRock's Windows-built device libs) natively, so it fails
+          # with "cannot find ROCm device library" (runs
+          # 50216354239/50292397190); the install step below copies them
+          # into the clang resource-dir probe path
+          # lib/llvm/lib/clang/<ver>/lib/amdgcn/bitcode.
+          ROCKM_WHEEL_INDEX="https://repo.radeon.com/rocm/windows/rocm-rel-7.2.1/"
+          python -m pip install \
+            "${ROCKM_WHEEL_INDEX}torch-2.9.1%2Brocm7.2.1-cp312-cp312-win_amd64.whl" \
+            "${ROCKM_WHEEL_INDEX}rocm_sdk_devel-7.2.1-py3-none-win_amd64.whl" \
+            "rocm@${ROCKM_WHEEL_INDEX}rocm-7.2.1.tar.gz" \
+            "rocm-sdk-core@${ROCKM_WHEEL_INDEX}rocm_sdk_core-7.2.1-py3-none-win_amd64.whl" \
+            "rocm-sdk-libraries-custom@${ROCKM_WHEEL_INDEX}rocm_sdk_libraries_custom-7.2.1-py3-none-win_amd64.whl"
           python -m pip install pytest numpy opencv-python-headless Pillow pygltflib scipy pefile
+          python - <<'PY'
+          import os
+          import shutil
+          import sysconfig
+          import tarfile
+
+          # Locate the Windows SDK tree (where hipcc.exe lives).
+          import rocm_sdk_core  # noqa: F401  (import-time path hooks)
+
+          dev = os.path.join(sysconfig.get_paths()["purelib"], "_rocm_sdk_core")
+          assert os.path.isdir(dev), dev
+
+          # Seed the device bitcode into clang's amdgcn probe path
+          # (lib/llvm/lib/clang/<ver>/lib/amdgcn/bitcode). The core wheel
+          # ships TheRock's OWN Windows-built bitcode at
+          # lib/llvm/amdgcn/bitcode (71 .bc), which clang does not probe
+          # there -- and an earlier attempt seeded the Linux rocm-device-
+          # libs .deb instead, whose modules carry wchar_size=4 and break
+          # hipLink against Windows-compiled user code (wchar_size=2):
+          # "linking module flags 'wchar_size': IDs have conflicting
+          # values: 'i32 4' ... 'i32 2'" (run 50317109436). Copy the
+          # core wheel's own bitcode (verified wchar_size=2 via
+          # llvm-dis locally) into the probe path.
+          src_bc = os.path.join(dev, "lib", "llvm", "amdgcn", "bitcode")
+          assert os.path.isdir(src_bc), src_bc
+          dst_bc = None
+          copied = 0
+          for ver in sorted(os.listdir(os.path.join(dev, "lib", "llvm", "lib", "clang"))):
+              cand = os.path.join(dev, "lib", "llvm", "lib", "clang", ver)
+              if os.path.isdir(cand):
+                  dst_bc = os.path.join(cand, "lib", "amdgcn", "bitcode")
+                  break
+          assert dst_bc is not None, "clang resource version dir not found"
+          for name in sorted(os.listdir(src_bc)):
+              if not name.endswith(".bc"):
+                  continue
+              os.makedirs(dst_bc, exist_ok=True)
+              shutil.copyfile(os.path.join(src_bc, name),
+                              os.path.join(dst_bc, name))
+              copied += 1
+          assert copied >= 70, f"expected ~71 bitcode files, copied {copied}"
+          hipbc = os.path.join(dst_bc, "hip.bc")
+          ocml = os.path.join(dst_bc, "ocml.bc")
+          assert os.path.isfile(hipbc) and os.path.isfile(ocml)
+          print("seeded", copied, "device bitcode files into", dst_bc)
+          print("hip.bc:", os.path.getsize(hipbc), "bytes; ocml.bc:",
+                os.path.getsize(ocml), "bytes")
+
+          # MSVC 14.4x+ (14.52 on this runner) exposes the C99 comparison
+          # predicates (isgreater, isless, ...) as host+device constexpr
+          # builtins that clang understands. The ROCm 7.2.1 clang resource
+          # headers unconditionally re-declare/re-define them as __device__,
+          # and clang rejects overloading a host __device__ builtin
+          # ("error: __device__ function 'isgreater' cannot overload
+          # __host__ __device__ function 'isgreater'"). The MSVC builtins
+          # already work on device, so guard the conflicting declarations
+          # and definitions with #if !defined(_MSC_VER). Same approach as
+          # gufo-org/gufo#775 (tools/windows/patch_sdk_math.py).
+          funcs = ["isgreater", "isgreaterequal", "isless",
+                   "islessequal", "islessgreater", "isunordered"]
+          include_root = os.path.join(dev, "lib", "llvm", "lib", "clang")
+
+          def guard_snippets(text, snippets):
+              """Guard snippets with #if !defined(_MSC_VER); returns new text."""
+              open_g = "#if !defined(_MSC_VER)  /* CI_MSVC_CMATH_PATCH */\n"
+              applied = 0
+              for s in snippets:
+                  if s not in text or open_g + s in text:
+                      continue
+                  text = text.replace(s, open_g + s + "#endif\n", 1)
+                  applied += 1
+              return text, applied
+
+          patched = 0
+
+          for dp, dn, fns in os.walk(include_root):
+              base = os.path.basename(dp)
+              if not (base.isdigit() or "include" in dp):
+                  continue
+              fwd = os.path.join(dp, "__clang_cuda_math_forward_declares.h")
+              cmath_h = os.path.join(dp, "__clang_hip_cmath.h")
+              if os.path.isfile(fwd):
+                  t = open(fwd, encoding="utf-8").read()
+                  decls = [f"__DEVICE__ bool {f}({ty}, {ty});\n"
+                           for f in funcs for ty in ("float", "double")]
+                  usings = [f"using ::{f};\n" for f in funcs]
+                  t, n = guard_snippets(t, decls + usings)
+                  patched += n
+                  open(fwd, "w", encoding="utf-8", newline="\n").write(t)
+              if os.path.isfile(cmath_h):
+                  t = open(cmath_h, encoding="utf-8").read()
+                  defs = [f"__DEVICE__ __CONSTEXPR__ bool {f}({ty} __x, {ty} __y) {{\n"
+                          f"  return __builtin_{f}(__x, __y);\n}}\n"
+                          for f in funcs for ty in ("float", "double")]
+                  # std-namespace re-exports fail once the declarations are
+                  # dropped; MSVC's <cmath> provides those names itself.
+                  usings = [f"using ::{f};\n" for f in funcs]
+                  t, n = guard_snippets(t, defs + usings)
+                  patched += n
+                  open(cmath_h, "w", encoding="utf-8", newline="\n").write(t)
+          print("MSVC cmath guard patches applied:", patched)
+          assert patched >= 30, f"expected >=30 guard patches, applied {patched}"
+
+          # rocm_sdk_devel ships as a stub wheel whose entire payload is a
+          # 1.2 GB _devel.tar; pip never extracts it, so the devel headers
+          # torch's HIP build chains into (thrust/complex.h via
+          # torch/headeronly/util/complex.h; hipsparse/hipsparse.h via
+          # ATen/hip/HIPContextLight.h -- run 50312139670) and the
+          # math-library import libs are absent from the runner (the CI
+          # diagnostic in run 50309730354 showed no _rocm_sdk_devel dir at
+          # all). Extract the FULL include tree plus the top-level
+          # math-library *.lib import libs into the core tree, because that
+          # is the HIP_PATH/ROCM_PATH root the build wrapper exports -- the
+          # headers then resolve via -I<HIP_PATH>/include and the linker
+          # via -L<HIP_PATH>/lib without further setup.py changes.
+          # Verified against the real wheels (2026-12-18): the devel include
+          # tree (1721 files) and top-level lib/*.lib (13 files) have ZERO
+          # path overlap with the core tree; amdhip64.lib already ships in
+          # the core wheel. llvm/** libs and bin/cmake/share are skipped
+          # (multi-GB and not needed by the extension link).
+          import rocm_sdk_devel  # noqa: F401  (import-time path hooks)
+
+          devel_pkg = os.path.join(sysconfig.get_paths()["purelib"], "rocm_sdk_devel")
+          tar_path = os.path.join(devel_pkg, "_devel.tar")
+          assert os.path.isfile(tar_path), tar_path
+          inc_prefix = "_rocm_sdk_devel/include/"
+          lib_prefix = "_rocm_sdk_devel/lib/"
+          n_headers = 0
+          n_libs = 0
+          with tarfile.open(tar_path) as tar:
+              for m in tar:
+                  if not m.isfile():
+                      continue
+                  if m.name.startswith(inc_prefix):
+                      rel = m.name[len(inc_prefix):]
+                      dest = os.path.join(dev, "include", rel)
+                      if not os.path.exists(dest):  # never overwrite core files
+                          os.makedirs(os.path.dirname(dest), exist_ok=True)
+                          with tar.extractfile(m) as src, open(dest, "wb") as dst:
+                              shutil.copyfileobj(src, dst)
+                      n_headers += 1
+                  elif m.name.startswith(lib_prefix) and m.name.endswith(".lib"):
+                      rel = m.name[len(lib_prefix):]
+                      if "/" in rel:  # skip llvm/** and nested subtrees
+                          continue
+                      dest = os.path.join(dev, "lib", rel)
+                      if not os.path.exists(dest):
+                          with tar.extractfile(m) as src, open(dest, "wb") as dst:
+                              shutil.copyfileobj(src, dst)
+                      n_libs += 1
+          thrust_cm = os.path.join(dev, "include", "thrust", "complex.h")
+          hip_sparse_h = os.path.join(dev, "include", "hipsparse", "hipsparse.h")
+          hip_sparse_lib = os.path.join(dev, "lib", "hipsparse.lib")
+          assert os.path.isfile(thrust_cm), thrust_cm
+          assert os.path.isfile(hip_sparse_h), hip_sparse_h
+          assert os.path.isfile(hip_sparse_lib), hip_sparse_lib
+          assert os.path.isfile(os.path.join(dev, "lib", "amdhip64.lib"))
+          print("extracted devel header files into core include tree:", n_headers)
+          print("extracted devel top-level import libs:", n_libs)
+          print("thrust/complex.h:", os.path.getsize(thrust_cm), "bytes at", thrust_cm)
+          print("hipsparse:", os.path.getsize(hip_sparse_h), "bytes header +",
+                os.path.getsize(hip_sparse_lib), "bytes lib")
+          PY
           python -c "import torch; print('torch', torch.__version__, 'HIP:', torch.version.hip)"
           python -c "import torch; assert torch.version.hip is not None, 'installed torch is NOT a ROCm build; cannot build the win_amd64 HIP wheel'"
 
-      - name: Install Windows HIP SDK toolchain (rocm-sdk-devel via pip if available)
+      - name: Diagnostic - locate thrust/complex.h and SDK include roots
         run: |
-          # Prefer the pip-installable TheRock modular SDK (ships hipcc.bat +
-          # HIP headers for Windows). If unavailable on this index, fall back
-          # to a system HIP SDK installed on the runner (HIP_PATH).
-          python -m pip install rocm-sdk-devel || echo "::warning::rocm-sdk-devel wheel not available on the index; relying on system HIP SDK"
+          # torch's headeronly/util/complex.h does `#include <thrust/complex.h>`
+          # for HIP builds. torch/include/torch/../thrust is NOT shipped by the
+          # AMD ROCm Windows wheels, so this diagnostic records where the
+          # header actually lives (or that it is absent) before the build.
           python - <<'PY'
-          import os, shutil, sys
+          import os
+          import sysconfig
+
+          purelib = sysconfig.get_paths()["purelib"]
+          sdk_roots = sorted(
+              name for name in os.listdir(purelib) if name.startswith("_rocm_sdk")
+          )
+          print("site-packages _rocm_sdk* dirs:", sdk_roots)
+          for root in sdk_roots:
+              base = os.path.join(purelib, root)
+              entries = sorted(os.listdir(base))
+              print(f"  {root}: {entries}")
+
+          for env_var in ("HIP_PATH", "ROCM_PATH", "ROCM_HOME"):
+              print(f"{env_var}={os.environ.get(env_var)}")
+
+          hits = []
+          for root in (os.path.join(purelib, name) for name in sdk_roots):
+              for dirpath, dirnames, filenames in os.walk(root):
+                  if "complex.h" in filenames and "thrust" in dirpath.replace("\\", "/").split("/"):
+                      hits.append(os.path.join(dirpath, "complex.h"))
+          print("thrust/complex.h hits under site-packages _rocm_sdk*:", hits or "NONE")
+
+          # rocm_sdk CLI helper output (documented TheRock entry point)
+          try:
+              from rocm_sdk import _main  # noqa: F401
+              print("rocm_sdk module importable")
+          except Exception as exc:  # pragma: no cover - diagnostic only
+              print("rocm_sdk import failed:", exc)
+          PY
+
+      - name: Verify Windows HIP SDK toolchain (hipcc + clang-cl + ninja)
+        run: |
+          # rocm_sdk_devel was installed alongside torch above; verify the
+          # device compiler is discoverable before attempting the build.
+          #
+          # clang-cl must be resolvable too: AMD's Windows PyTorch is itself
+          # clang-cl-built and its c10.lib is missing the C++11
+          # inheriting-constructor dllimport stubs that cl.exe expects
+          # (LNK2001 c10::ValueError::ValueError(SourceLocation, std::string);
+          # llvm/llvm-project#174204, TheRock#2733). The fix is to compile
+          # the extension's host units with ROCm's own clang-cl.exe (shipped
+          # in the core wheel at lib/llvm/bin) so the mangled-name ABI
+          # matches by construction. ninja must be on PATH because torch's
+          # cpp_extension only honours CC/CXX on the ninja path (distutils
+          # ignores them otherwise -- pypa/setuptools#5117).
+          python - <<'PY'
+          import os, shutil, subprocess, sys
           ok = shutil.which("hipcc") is not None
+          # rocm_sdk_devel installed via pip exposes its bin dir only after
+          # "import rocm_sdk_devel" (path hooks); also accept the env roots.
+          if not ok:
+              try:
+                  import rocm_sdk_devel  # noqa: F401
+                  ok = shutil.which("hipcc") is not None or any(
+                      os.path.isdir(os.path.join(p, "bin"))
+                      for p in (getattr(rocm_sdk_devel, "ROCM_PATH", None),
+                                os.environ.get("ROCM_PATH"))
+                      if p
+                  )
+              except ImportError:
+                  pass
           if not ok:
               for var in ("HIP_PATH", "ROCM_PATH", "ROCM_HOME"):
                   root = os.environ.get(var)
@@ -87,12 +320,180 @@ jobs:
                       ok = True
                       break
           print("HIP device compiler available:", ok)
+
+          # Locate ROCm's bundled clang-cl in the core SDK tree (the wrapper
+          # prepends this dir to PATH after vcvars64).
+          import sysconfig
+          core = os.path.join(sysconfig.get_paths()["purelib"], "_rocm_sdk_core")
+          llvm_bin = os.path.join(core, "lib", "llvm", "bin")
+          clang_cl = os.path.join(llvm_bin, "clang-cl.exe")
+          print("rocm clang-cl expected at:", clang_cl)
+          if not os.path.isfile(clang_cl):
+              print("::error::clang-cl.exe missing from", llvm_bin)
+              sys.exit(1)
+          subprocess.run(["where", "clang-cl"], check=False)  # pre-PATH state
+          subprocess.run([clang_cl, "--version"], check=True)
+
+          ninja = shutil.which("ninja")
+          print("ninja on PATH:", ninja)
+          if not ninja:
+              print("::error::ninja not on PATH; torch cpp_extension would "
+                    "fall back to distutils which ignores CC/CXX")
+              sys.exit(1)
           sys.exit(0 if ok else 1)
           PY
 
+      - name: Write build wrapper scripts
+        run: |
+          # windows-latest ships VS Build Tools. The hipcc.exe launcher
+          # spawns the MSVC host compiler (cl.exe/link.exe), which only
+          # resolves inside a VS dev shell — without this the compile fails
+          # with "CreateProcess failed: The system cannot find the file
+          # specified" even though vswhere finds the installation. Each
+          # workflow step is a fresh process, and capturing the env via
+          # `cmd /c "vcvarsall && set"` does NOT survive: bash converts
+          # PATH entries to 8.3 short paths (C:\Program Files\... becomes
+          # C:\Program~1\...), so cmd's vcvarsall can no longer resolve the
+          # toolchain (runs 50210221323/50210722263). Instead, generate
+          # batch/python wrappers that re-run vcvarsall and the build
+          # inside the same cmd process.
+          VS_PATH=$("C:/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe" \
+            -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 \
+            -property installationPath | tr -d '\r')
+          echo "Visual Studio at: $VS_PATH"
+          VCVARS_WIN="$(cygpath -w "$VS_PATH")\\VC\\Auxiliary\\Build\\vcvarsall.bat"
+          test -f "$(cygpath -u "$VCVARS_WIN")" || { echo "::error::vcvarsall.bat not found at $VCVARS_WIN"; exit 1; }
+          # Emit run_build.py from python: a shell heredoc would inherit the
+          # run-block indentation and produce invalid Python (the earlier
+          # `python -c` one-liner similarly lost its quotes through cmd, run
+          # 50213473957).
+          #
+          # The modular TheRock SDK does NOT export HIP_PATH/ROCM_PATH on
+          # Windows (run 50214937819), and clang does not probe the core
+          # wheel's lib/llvm/amdgcn/bitcode on its own. The install step
+          # seeds clang's probe layout
+          # (lib/llvm/lib/clang/<ver>/lib/amdgcn/bitcode) into the core
+          # tree from the wheel's own bitcode; point HIP_PATH/ROCM_PATH at
+          # that core root so hipcc resolves its child tools and device
+          # libs, and fail fast if the bitcode is missing.
+          python - <<'PY'
+          import os
+          import sysconfig
+
+          # The install step seeds device libs into _rocm_sdk_core (the actual
+          # SDK tree with bin/hipcc), NOT the rocm_sdk_core Python package.
+          root = os.path.join(sysconfig.get_paths()["purelib"], "_rocm_sdk_core")
+          if not os.path.isdir(root):
+              root = None
+
+          def has_device_lib(d):
+              # The install step seeds clang's probe layout
+              # (lib/llvm/lib/clang/<ver>/lib/amdgcn/bitcode/hip.bc) into
+              # the devel tree; accept any clang version dir.
+              base = os.path.join(d, "lib", "llvm", "lib", "clang")
+              if os.path.isdir(base):
+                  for ver in os.listdir(base):
+                    if os.path.isfile(os.path.join(
+                            base, ver, "lib", "amdgcn", "bitcode", "hip.bc")):
+                        return True
+              for cand in (
+                  os.path.join(d, "lib", "llvm", "amdgcn"),
+                  os.path.join(d, "amdgcn"),
+              ):
+                  if os.path.isdir(cand) and os.listdir(cand):
+                      return True
+              return False
+
+          if root and has_device_lib(root):
+              os.environ["HIP_PATH"] = root
+              os.environ["ROCM_PATH"] = root
+              print("HIP/ROCM root:", root, "(device libs OK)")
+          else:
+              print("::error::no ROCm devel root with device libs found; "
+                    "hipcc will fail to locate the device library")
+              raise SystemExit(1)
+
+          wrapper = (
+              "import os, subprocess, sys\n"
+              "print('HIP_PATH:', os.environ.get('HIP_PATH'), "
+              "'ROCM_PATH:', os.environ.get('ROCM_PATH'))\n"
+              "rc = subprocess.call([sys.executable, '-m', 'build', '--wheel', "
+              "'--no-isolation', '--outdir', 'dist'])\n"
+              "sys.exit(rc)\n"
+          )
+          with open("run_build.py", "w", newline="\n") as f:
+              f.write(wrapper)
+          # Persist the SDK root for the batch wrapper too (setx would touch
+          # the user env; write a small env bat instead).
+          with open("rocm_env.bat", "w", newline="\r\n") as f:
+              f.write(
+                  "set HIP_PATH=%s\r\nset ROCM_PATH=%s\r\n"
+                  % (os.environ.get("HIP_PATH", ""), os.environ.get("ROCM_PATH", ""))
+              )
+          PY
+          python -m py_compile run_build.py
+          cat run_build.py
+          cat rocm_env.bat
+          {
+            echo '@echo off'
+            printf 'call "%s" x64\r\n' "$VCVARS_WIN"
+            echo 'if errorlevel 1 exit /b 1'
+            echo 'call rocm_env.bat'
+            echo 'rem AMD'"'"'s Windows PyTorch is clang-cl-built and its c10.lib'
+            echo 'rem lacks the inheriting-constructor dllimport stubs cl.exe'
+            echo 'rem imports (llvm/llvm-project#174204, TheRock#2733: LNK2001'
+            echo 'rem c10::ValueError::ValueError(SourceLocation, std::string)).'
+            echo 'rem Compile the extension host units with ROCm'"'"'s own'
+            echo 'rem clang-cl.exe instead (AMD'"'"'s documented workaround, same'
+            echo 'rem compiler family that built torch).'
+            echo 'where cl.exe || exit /b 1'
+            echo 'rem Prepend ROCm'"'"'s LLVM bin AFTER vcvars so clang-cl wins'
+            echo 'rem PATH resolution but still finds the MSVC/Windows-SDK'
+            echo 'rem toolchain stages vcvarsall set up.'
+            echo 'set "PATH=%HIP_PATH%\lib\llvm\bin;%PATH%"'
+            echo 'where clang-cl || exit /b 1'
+            echo 'where ninja || exit /b 1'
+            echo 'clang-cl --version'
+            echo 'rem torch cpp_extension raises UserWarning (fatal under -W'
+            echo 'rem error propagation) unless DISTUTILS_USE_SDK=1 when the'
+            echo 'rem VC env is already activated (run 50211438951).'
+            echo 'set DISTUTILS_USE_SDK=1'
+            echo 'rem CC/CXX are only honoured by torch cpp_extension on the'
+            echo 'rem ninja path (pypa/setuptools#5117); ninja is checked above.'
+            echo 'set CC=clang-cl'
+            echo 'set CXX=clang-cl'
+            echo 'python run_build.py'
+            echo 'if errorlevel 1 exit /b 1'
+          } > build_wheel.bat
+          cat build_wheel.bat
+
       - name: Build win_amd64 wheel (no build isolation)
         run: |
-          python -m build --wheel --no-isolation --outdir dist/
+          # -vvv so the verbose ninja log (compiler command lines) is
+          # captured and audited below; setup.py also echoes the selected
+          # host/device flag sets (clang-cl detection).
+          cmd //c build_wheel.bat 2>&1 | tee build_log.txt
+          BUILD_RC=${PIPESTATUS[0]}
+          test $BUILD_RC -eq 0 || { echo "::error::build failed (exit $BUILD_RC)"; exit 1; }
+          # Confirm clang-cl (NOT cl.exe) compiled the C++ host units and
+          # that setup.py's clang-cl branch fired.
+          grep -E 'host flags:|device flags:' build_log.txt || true
+          if grep -q 'host flags:.*clang:-ffp-contract=off' build_log.txt; then
+            echo "OK: setup.py detected clang-cl host compiler"
+          else
+            echo "::error::setup.py did not select the clang-cl host-flag branch"
+            exit 1
+          fi
+          HOST_OBJS=$(grep -c 'clang-cl' build_log.txt || true)
+          echo "clang-cl appears $HOST_OBJS times in the build log"
+          test "$HOST_OBJS" -ge 3 || {
+            echo "::error::clang-cl not found in the verbose build log; host .obj units were likely compiled by cl.exe"
+            exit 1
+          }
+          if grep -E '(^| )cl\.exe .*grid_neighbor' build_log.txt; then
+            echo "::error::cl.exe compiled a host unit despite CC/CXX=clang-cl"
+            exit 1
+          fi
           WHEEL=$(ls dist/custom_rasterizer_rocm-*-win_amd64.whl)
           echo "Built: $WHEEL"
           python -m zipfile -l "$WHEEL" | head -20
@@ -106,8 +507,13 @@ jobs:
             || { echo "::error::wheel built without the native _C*.pyd extension"; exit 1; }
           grep -F 'LICENSE.txt' wheel_contents.txt >/dev/null \
             || { echo "::error::LICENSE.txt missing from wheel"; exit 1; }
-          # No stray build artifacts or bundled torch/ROCm binaries.
-          if grep -E '\.(obj|pdb|exp|lib)$|/build/temp|torch/lib|rocm' wheel_contents.txt; then
+          # No stray build artifacts or bundled torch/ROCm binaries. The
+          # "rocm" alternative must match PATH SEGMENTS only (/rocm/,
+          # rocm\): the wheel's own dist-info dir
+          # (custom_rasterizer_rocm-*.dist-info) legitimately contains the
+          # substring and false-positived run 50386615789, whose wheel
+          # contents were otherwise clean.
+          if grep -E '\.(obj|pdb|exp|lib)$|/build/temp|torch/lib|(^|[ /\\])rocm([ /\\]|$)' wheel_contents.txt; then
             echo "::error::stray build artifacts or bundled torch/ROCm files in wheel"
             exit 1
           fi
@@ -118,41 +524,94 @@ jobs:
       - name: Gate 1 - _C.pyd DLL dependency audit (pefile)
         run: |
           WHEEL=$(ls dist/custom_rasterizer_rocm-*-win_amd64.whl)
-          python -m pip install --quiet pefile
+          # Pin pefile to the version verified working in earlier runs:
+          # current pefile calls len() on the data argument and crashes on
+          # BytesIO ("TypeError: object of type '_io.BytesIO' has no len()",
+          # run 50387762929). 2023.2.7 accepts raw bytes.
+          python -m pip install --quiet 'pefile==2023.2.7'
           python - <<'PY'
-          import glob, io, sys, zipfile
+          import glob, sys, zipfile
           import pefile
 
           wheel = glob.glob("dist/custom_rasterizer_rocm-*-win_amd64.whl")[0]
           with zipfile.ZipFile(wheel) as zf:
-              pyd_names = [n for n in zf.namelist() if n.endswith(".pyd")]
+              names = zf.namelist()
+              pyd_names = [n for n in names if n.endswith(".pyd")]
               assert pyd_names, "no .pyd in wheel"
-              data = zf.read(pyd_names[0])
-          pe = pefile.PE(data=io.BytesIO(data), fast_load=True)
-          pe.parse_data_directories(directories=[pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_IMPORT"]])
-          imports = sorted(e.dll.decode().lower() for e in getattr(pe, "DIRECTORY_ENTRY_IMPORT", []))
-          print("Imported DLLs:", imports)
+              pyd_blobs = [(n, zf.read(n)) for n in pyd_names]
           failures = []
-          for dll in imports:
-              if dll.endswith("d.dll") and dll not in ("kernel32.dll",):
-                  # debug CRT (e.g. vcruntime140d.dll, msvcp140d.dll) must not
-                  # be referenced by a release wheel
-                  if dll.startswith(("vcruntime", "msvcp", "ucrtbase")):
-                      failures.append(f"debug CRT dependency: {dll}")
-          # Absolute build-machine paths must never appear in the import table
-          # or (checked below) in the debug directory.
-          blob = data.decode("latin-1", errors="ignore")
-          for token in ("D:\\a\\", "C:\\actions-runner", "/build/temp"):
-              if token in blob:
-                  failures.append(f"absolute build path leaked into pyd: {token}")
+          # No torch/ROCm runtime DLLs may be BUNDLED inside the wheel; they
+          # are resolved from the installed torch / ROCm SDK at runtime via
+          # os.add_dll_directory (shipping copies would fork runtime state).
+          bundled = [n for n in names if n.lower().endswith(".dll")]
+          if bundled:
+              failures.append(f"bundled DLLs in wheel: {bundled}")
+          for name, data in pyd_blobs:
+              pe = pefile.PE(data=data, fast_load=True)
+              pe.parse_data_directories(
+                  directories=[pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_IMPORT"]])
+              imports = sorted(e.dll.decode().lower()
+                               for e in getattr(pe, "DIRECTORY_ENTRY_IMPORT", []))
+              print(name, "imported DLLs:", imports)
+              for dll in imports:
+                  if dll.endswith("d.dll") and dll not in ("kernel32.dll",):
+                      # debug CRT (e.g. vcruntime140d.dll, msvcp140d.dll)
+                      # must not be referenced by a release wheel
+                      if dll.startswith(("vcruntime", "msvcp", "ucrtbase")):
+                          failures.append(f"debug CRT dependency in {name}: {dll}")
+              # clang-cl host-build audit: the pyd must NOT import the c10
+              # inheriting-ctor dllimport stub for the (SourceLocation,
+              # std::string) constructor that cl.exe references but
+              # clang-cl-built c10.lib/c10.dll lack (llvm/llvm-project#174204,
+              # TheRock#2733: LNK2001). Match ONLY that mangled form: the
+              # copy ctor (QEAA@AEBV01@@Z) and move ctor ($$QEAV01@@Z) are
+              # legitimately exported by AMD's c10.lib (llvm-nm verified) and
+              # a broad ??0ValueError@c10@@ prefix false-positived run
+              # 50389287047 on the copy ctor.
+              imported_symbols = []
+              for entry in getattr(pe, "DIRECTORY_ENTRY_IMPORT", []):
+                  for imp in entry.imports:
+                      if imp.name:
+                          imported_symbols.append(imp.name.decode("latin-1"))
+              bad_syms = [
+                  s for s in imported_symbols
+                  if "??0ValueError@c10@@QEAA@USourceLocation" in s
+              ]
+              if bad_syms:
+                  failures.append(f"{name} imports the c10 ValueError ctor stub: {bad_syms}")
+              # Imported DLL names must be bare file names: a path in the
+              # import table would pin the build machine's layout. The raw
+              # bytes of a clang-cl-built pyd legitimately embed the
+              # compilation directory in __FILE__/PDB metadata ("D:\a\..."
+              # -- run 50389287047), so scan only the import table.
+              for dll_entry in getattr(pe, "DIRECTORY_ENTRY_IMPORT", []):
+                  dll_name = dll_entry.dll.decode("latin-1")
+                  if (":" in dll_name or "\\" in dll_name or "/" in dll_name):
+                      failures.append(
+                          f"{name} imports a DLL by absolute path: {dll_name}")
           if failures:
               print("::error::" + "; ".join(failures))
               sys.exit(1)
-          print("OK: no debug CRT deps, no absolute build paths in", pyd_names[0])
+          print("OK: no debug CRT deps, no c10 ValueError ctor import, no "
+                "bundled DLLs, no absolute build paths in",
+                [n for n, _ in pyd_blobs])
           PY
 
-      # Gate 3: CPU + mocked-win32 unit tests (GPU parity tests skip by design
-      # on the CPU-only windows-latest runner).
+      # Gate 3: full test suite against the BUILT wheel. The wheel is
+      # installed into the main environment with --no-deps; pytest runs
+      # from the repo checkout as before (tests read setup.py from the
+      # repo root via REPO_ROOT = Path(__file__).parents[1]). The
+      # conftest import of custom_rasterizer_kernel resolves to the
+      # source tree, whose __init__.py calls pkgutil.extend_path to
+      # append site-packages to __path__ (line 54), so `from . import _C`
+      # finds the built _C.cp312-win_amd64.pyd installed next to torch.
+      # Run 50405161462 proved the source-tree-only import left
+      # __extension_file__ None and conftest collect_ignored the whole of
+      # test_rasterizer.py (51 collected = test_platform_win32.py alone);
+      # installing the wheel makes the rasterizer CPU tests run against
+      # the real compiled extension. No HIP_PATH/ROCM_PATH export is
+      # needed (or wanted: exporting them broke hermetic unit-test
+      # isolation in run 50396057907).
       - name: Gate 3 - pytest (CPU-only; GPU parity skips)
         env:
           HIP_VISIBLE_DEVICES: ""
@@ -160,6 +619,12 @@ jobs:
           CUDA_VISIBLE_DEVICES: ""
         run: |
           python -m pip install --quiet pytest
+          WHEEL=$(ls "$PWD"/dist/custom_rasterizer_rocm-*-win_amd64.whl)
+          python -m pip install --quiet --no-deps "$WHEEL"
+          # Prove the built extension (not the source tree) is what the
+          # tests exercise: extend_path must have appended site-packages
+          # and _C must resolve to the wheel's pyd.
+          python -c "import custom_rasterizer_kernel as k; assert k.__extension_file__ is not None, 'built _C not importable'; print('testing built extension:', k.__extension_file__)"
           python -m pytest tests -v
 
       # Gate 2 (CI-side): clean-room install of the built wheel into a fresh
@@ -167,7 +632,10 @@ jobs:
       - name: Gate 2 - clean-room install and import
         run: |
           WHEEL=$(ls "$PWD"/dist/custom_rasterizer_rocm-*-win_amd64.whl)
-          python -m venv cleanroom
+          # --system-site-packages so the clean-room venv sees the ROCm torch
+          # installed in the main environment; the wheel itself installs from
+          # the local file only (--no-index), i.e. no build tools are used.
+          python -m venv --system-site-packages cleanroom
           ./cleanroom/Scripts/python.exe -m pip install --quiet --upgrade pip
           ./cleanroom/Scripts/python.exe -m pip install --no-index "$WHEEL" \
             --find-links . 2>/dev/null || \

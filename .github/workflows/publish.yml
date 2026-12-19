@@ -9,13 +9,17 @@ on:
   workflow_dispatch:
 
 jobs:
-  # NOTE on Windows (win_amd64): no CI job is defined because the ROCm
-  # PyTorch wheels (torch+rocm6.4) are Linux-only and windows-latest
-  # runners have no HIP SDK, so a native extension build cannot run there.
-  # setup.py already supports win32 source builds when a HIP SDK is present
-  # (HIP_PATH / ROCM_PATH are detected by _windows_hip_sdk_dirs()); Windows
-  # users should install from sdist on a machine with the HIP SDK installed:
+  # NOTE on Windows (win_amd64): the publish pipeline stays Linux-only until
+  # Windows GPU parity is verified on real hardware (Gate 4; see
+  # scripts/verify_windows_gpu.ps1 and the README "EXPERIMENTAL" note).
+  # The win_amd64 wheel build + Gate 1-3 checks run in the separate,
+  # never-publishing .github/workflows/windows-wheel.yml (manual dispatch /
+  # PR-triggered). Windows users can build from sdist on a machine with the
+  # HIP SDK installed:
   #   pip install --no-binary custom-rasterizer-rocm --no-build-isolation custom-rasterizer-rocm
+  # or set PYTORCH_ROCM_ARCH explicitly (bypasses broken offload-arch.exe
+  # launchers in ROCm portable installs):
+  #   set PYTORCH_ROCM_ARCH=gfx1030;gfx1100;gfx1101;gfx1102;gfx1200;gfx1201
   build-linux:
     name: Build Linux wheel (ROCm, manylinux)
     runs-on: ubuntu-latest
