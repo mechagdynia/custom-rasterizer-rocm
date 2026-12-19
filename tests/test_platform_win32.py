@@ -419,6 +419,8 @@ def _load_package_init(fake_torch, tmp_path):
     shadowed in sys.modules during exec so pkgutil.extend_path cannot pull
     the repository source tree (and its in-tree HIP-built _C*.so) back in.
     """
+    import shutil
+
     init_py = REPO_ROOT / "custom_rasterizer_kernel" / "__init__.py"
 
     fake_c = types.ModuleType("custom_rasterizer_kernel._C")
@@ -454,11 +456,31 @@ def _load_package_init(fake_torch, tmp_path):
     # sys.modules must also carry the fake _C as an attribute.
     namespace["__import__"] = _import
     package._C = fake_c
-    with mock.patch.dict(
-        sys.modules,
-        {"torch": fake_torch, "custom_rasterizer_kernel": package},
-    ):
-        exec(compile(code, str(init_py), "exec"), namespace)  # noqa: S102 - test seam
+    
+    # On Linux Python 3.12+, shutil.which() checks sys.platform == "win32"
+    # and calls shutil._winapi.NeedCurrentDirectoryForExePath(), but
+    # shutil._winapi is None on Linux. When tests mock sys.platform to
+    # "win32", we must patch shutil._winapi to avoid AttributeError.
+    # Python 3.10 doesn't have _winapi at all, so we use create=True.
+    if sys.version_info < (3, 12) or getattr(shutil, "_winapi", None) is not None:
+        # Python < 3.12 or _winapi is already set (shouldn't happen on Linux)
+        with mock.patch.dict(
+            sys.modules,
+            {"torch": fake_torch, "custom_rasterizer_kernel": package},
+        ):
+            exec(compile(code, str(init_py), "exec"), namespace)  # noqa: S102 - test seam
+    else:
+        # Python 3.12+ on Linux: need to patch shutil._winapi
+        fake_winapi = types.SimpleNamespace(
+            NeedCurrentDirectoryForExePath=lambda *_: False
+        )
+        with mock.patch.object(shutil, "_winapi", fake_winapi, create=True):
+            with mock.patch.dict(
+                sys.modules,
+                {"torch": fake_torch, "custom_rasterizer_kernel": package},
+            ):
+                exec(compile(code, str(init_py), "exec"), namespace)  # noqa: S102
+    
     return namespace, fake_c
 
 
